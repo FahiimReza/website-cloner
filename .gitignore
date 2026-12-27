@@ -4,3 +4,7 @@ workspace/
 .env
 *.log
 .DS_Store
+
+.kilo/
+coverage/
+*.tsbuildinfo

@@ -1,385 +1,359 @@
 # Site Cloner
 
-**Autonomous Website & Architecture Cloner** - A production-grade system that crawls, extracts, and synthesizes complete Next.js clones of target websites.
+Autonomous website cloner that captures a runnable, offline static snapshot of a site — pages, stylesheets, scripts, fonts, images, CSS variables, SPA fallback routes and captured API responses — then verifies the clone pixel-by-pixel against the original and repairs what it can.
 
-## Overview
+Each clone gets its own workspace folder, so you can keep many clones side by side and run any of them locally later.
 
-Site Cloner is an autonomous agent-based system that:
+---
 
-1. **Crawls & Renders** - Uses headless Chromium (Playwright) to fully render SPAs, handle lazy-loading, interactive states, and multiple viewports
-2. **Extracts & Reverse-Engineers** - Derives design tokens (colors, fonts, spacing, shadows), component hierarchy, layout zones, routing graphs, assets, and API contracts
-3. **Synthesizes Clean Code** - Generates a production-ready Next.js 14+ App Router project with TypeScript, Tailwind CSS, and inferred API routes
-4. **Verifies & Repairs** - Runs visual/functional regression against original captures, automatically fixing discrepancies in a loop
+## What kind of clone is this?
 
-## Architecture
+The default (`mirror`) engine produces a **static snapshot with mocked client-side API** — not a dynamic fullstack application.
 
-```
-site-cloner/
-├── src/
-│   ├── cli.ts                    # CLI entrypoint
-│   ├── config.ts                 # Zod-validated configuration
-│   ├── types/site-spec.ts        # Complete TypeScript/Zod schemas for SiteSpec
-│   ├── crawler/
-│   │   ├── browser-pool.ts       # Managed Playwright browser/context pool
-│   │   ├── url-normalizer.ts     # Canonicalization, deduplication, filtering
-│   │   ├── page-harvester.ts     # DOM capture, screenshots, performance metrics
-│   │   ├── network-interceptor.ts # XHR/Fetch/GraphQL capture + schema inference
-│   │   └── crawl-orchestrator.ts # BFS/priority crawl loop
-│   ├── analyzer/
-│   │   ├── token-extractor.ts    # Design system extraction (colors, fonts, spacing...)
-│   │   ├── layout-segmenter.ts   # Shared layouts vs page-specific sections
-│   │   ├── asset-downloader.ts   # Local asset download + manifest rewriting
-│   │   └── spec-builder.ts       # Compiles raw artifacts → site-spec.json
-│   ├── agent/
-│   │   ├── tools.ts              # File/shell/screenshot tools for agents
-│   │   ├── prompts.ts            # Specialized system prompts (Architect, UI Coder, API Synthesizer, Visual Fixer)
-│   │   ├── generator.ts          # Multi-phase code generation pipeline
-│   │   └── verifier.ts           # Visual/functional verification + repair loop
-│   └── utils/
-│       ├── dom-compressor.ts     # Noise removal, semantic compression
-│       └── schema-inferrer.ts    # TypeScript interfaces + mock fixtures from API payloads
-```
+| Layer | How it works |
+|---|---|
+| Pages | Mirrored HTML under `snapshot/pages/...`, served by the built-in static server |
+| Assets | Original CSS, JS, images and fonts downloaded to `snapshot/_assets/<host>/...`; URLs rewritten to local paths |
+| Client-side behaviour | Original site JS runs in the browser (sliders, carousels, tabs, menus, hydration) |
+| API calls | Captured XHR/fetch responses saved under `snapshot/api/` and replayed via `api-routes.json` (including body-hash matching for POSTs) |
+| Backend | None — no database, no application server, no real business logic |
+| Forms / mutations | Replay a captured mock if one exists; otherwise the static server answers `405` |
+| Fresh data | Not live — API responses are frozen at clone time |
+| Runtime requests | Runtime `/_next/...` chunks, image optimizer URLs and root-relative media resolve through `assets.json` and the `_assets` tree |
+
+A legacy `macro` engine (`--engine macro`) exists that synthesizes a Next.js 14 App Router project with components, Tailwind styles and mocked route handlers. It is a rebuild, not a fullstack copy of the original backend, and has lower visual fidelity than the mirror engine.
+
+---
+
+## Requirements
+
+- **Node.js 20+**
+- **npm**
+- **Chromium for Playwright** (`npx playwright install chromium`)
+
+No LLM API key is needed for the default `mirror` engine. LLM settings in `.env` are only used by the legacy `macro` synthesis engine.
+
+---
 
 ## Installation
 
 ```bash
-# Clone and install
-git clone <repo>
-cd site-cloner
-npm install
+git clone https://github.com/FahiimReza/website-cloner.git
+cd website-cloner
 
-# Install Playwright browsers
+npm install
 npx playwright install chromium
 
-# Build
+# Optional: build the compiled CLI
 npm run build
 ```
 
-## Configuration
+`workspace/` is git-ignored — cloned sites stay on your machine and are never committed.
 
-Copy `.env.example` to `.env` and configure:
+---
+
+## Quick Start
 
 ```bash
-# LLM Provider (required for generation)
-LLM_PROVIDER=openai          # or anthropic, kilo-gateway
-OPENAI_API_KEY=sk-...
-OPENAI_MODEL=gpt-4o
+# 1. Probe a site without cloning (sitemap + homepage links estimate)
+npm run cloner -- estimate https://example.com
 
-# Crawler settings
-CRAWL_MAX_CONCURRENCY=3
-CRAWL_VIEWPORT_WIDTH=1440
-CRAWL_VIEWPORT_HEIGHT=900
+# 2. Clone 20 pages
+npm run cloner -- clone https://example.com --max-pages 20 --max-depth 3
 
-# Verification thresholds
-VERIFY_PIXELMATCH_THRESHOLD=0.1
-VERIFY_MAX_VISUAL_DIFF=0.05
+# 3. Run the clone later
+npm run cloner -- run <clone-id>
+
+# Or open the interactive console
+npm run cloner
 ```
 
-## Usage
+After `npm run build`, the compiled binary works the same way:
 
-### Interactive console
+```bash
+node dist/cli.js https://example.com -p 20 -d 3
+```
 
-Run with no arguments (or `menu` / `wizard`) for a TTY menu — clone, run, verify, list, estimate, prune:
+---
+
+## Interactive Console
+
+Run with no arguments (or `menu` / `wizard`) on a terminal:
 
 ```bash
 npm run cloner
 npm run cloner -- menu
 ```
 
-The clone wizard matches your URL, probes the site (`robots.txt`, sitemaps, homepage links), prints a size estimate plus the candidate page list, then lets you pick: full site with a page cap, first N pages, a page range (`11-30`), or only paths matching a filter. It asks for depth, viewports and concurrency, shows a summary, then offers to run the clone locally when it finishes.
+Menu:
 
-### Basic Clone
+1. **Clone a site** — probes the site, prints the page estimate and candidate list, then lets you pick scope: full site with page cap, first N pages, page range (`11-30`), or only matching paths. Asks for depth, viewports, concurrency and whether to verify after cloning. Offers to serve the clone when it finishes.
+2. **Run a clone** — pick from a numbered list of runnable clones and serve locally.
+3. **Verify a clone** — re-run visual verification, optional viewport filter and fail-fast.
+4. **List clones** — status, pages, size, date and runnable flag.
+5. **Estimate a site** — probe only, no clone.
+6. **Prune clones** — delete old/failed workspaces with confirmation.
 
-```bash
-# Full pipeline: crawl → analyze → mirror snapshot → verify (default engine: mirror)
-npm run cloner -- https://example.com --max-pages 20 --max-depth 3
+The console reads piped input as well as interactive TTY input.
 
-# Or using the built binary
-./dist/cli.js https://example.com -p 20 -d 3
+---
 
-# Probe a site without cloning — candidate count + ordered page list
-npm run cloner -- estimate https://example.com --preview 40
+## Scope Selection
 
-# Whole-site clone (all discoverable pages, safety cap 2000; override with --max-pages)
-npm run cloner -- clone https://example.com --full
-npm run cloner -- clone https://example.com --full --max-pages 500
+Choose how much of a site to clone:
 
-# Slice the candidate list (from `estimate`): first N, range, or explicit ordinals
-npm run cloner -- clone https://example.com --pages first:25
-npm run cloner -- clone https://example.com --pages 11-30
-npm run cloner -- clone https://example.com --pages 1,3,5
-npm run cloner -- clone https://example.com --pages 2-3 --viewports desktop --concurrency 2
+| Goal | CLI | Wizard choice |
+|---|---|---|
+| Whole site (all discoverable pages, safety cap 2000) | `--full` | `1) Full site` |
+| Whole site with custom cap | `--full --max-pages 500` | full site + page cap |
+| First N pages | `--pages first:25` or `--max-pages 25` | `2) First N pages` |
+| Size crawl from the estimate | `--max-pages auto` | — |
+| Page range from the estimate candidate list | `--pages 11-30` | `3) Page range` |
+| Specific ordinals from the candidate list | `--pages 1,3,5` | — |
+| Only matching paths (regex/substring, case-insensitive) | `--pages /about,/admission` | `4) Only matching paths` |
+| Extra include/exclude filters | `--include <patterns...>` / `--exclude <patterns...>` | — |
 
-# Only paths matching filters, or size the crawl from the estimate
-npm run cloner -- clone https://example.com --pages /about,/admission
-npm run cloner -- clone https://example.com --max-pages auto
+Behavior details:
 
-# Serve the mirrored clone later (id can be a unique prefix/substring)
-npm run cloner -- run <clone-id-or-prefix> --port 4500
-npm run cloner -- serve <clone-id> --port 4500
-npm run cloner -- run              # pick from a numbered list of runnable clones
+- **`--full`** probes the site first, sets depth to 50 and cap to 2000 (or `--max-pages` if given), then BFS-crawls all same-site links.
+- **`--pages A-B` / `1,3,5`** crawl exactly the selected URLs from the estimate candidate list (no link following).
+- **`--pages first:N`** follows links until N pages are crawled.
+- **`--pages /path,...`** crawls the seed and only queues discovered links matching one of the filters.
+- The wizard's default full-site page cap is `min(2000, max(20, estimatedPages + 10))`.
 
-# Re-verify a clone (runs asset/title repair passes on failure)
-npm run cloner -- verify <clone-id> --viewport mobile --fail-fast
-npm run cloner -- test <clone-id>
+---
 
-# List (JSON available) or prune workspaces
-npm run cloner -- list
-npm run cloner -- list --json
-npm run cloner -- prune --older-than 7 --keep 3 --failed
-```
-
-### Mirror engine (default)
-
-`--engine mirror` produces a static, self-contained snapshot of the site under
-`workspace/<clone-id>/snapshot/`: every page is rewritten to local `_assets/`, CSS
-`url()` / `@import` references are localised, internal links become root-relative, and
-the built-in server handles clean URLs (`/about` → `/about.html`), section prefixes
-(`/about/team` → `/about`), and SPA shells (catch-all route `*` recorded in
-`routes.json`). Verification boots the snapshot, pixel-compares every route against the
-original crawl screenshot, checks titles / console errors / failed local requests, and
-runs a bounded repair loop that restores missing assets and patches titles before
-re-checking failed routes. Captured same-origin XHR/fetch responses (any HTTP verb)
-are written under `snapshot/api/` and served via `api-routes.json`, keyed by
-`<METHOD> <path+query>` with a bare-path fallback, so client boot calls that expect
-JSON (countdowns, carousels) and form POSTs still resolve offline. Non-GET requests
-without a captured mock return 405. Verification also writes
-`verification/contact-sheet.html` — an offline gallery of original / clone / diff
-screenshots per route and viewport. The legacy synthesis pipeline remains available
-with `--engine macro`.
-
-### Multi-viewport capture and verification
-
-Set `CRAWL_SCREENSHOT_VIEWPORTS` (default `desktop,mobile`) to a comma list of
-`desktop`, `mobile`, and `tablet` (`768x1024`). Each page is captured at every selected
-viewport, the mirror copies each baseline screenshot, and the verifier checks the
-clone at every viewport the crawl captured, writing `clone-<slug>-<w>x<h>.png` and
-`diff-<slug>-<w>x<h>.png` per viewport and reporting the worst diff at route level.
-`desktop` uses the configured crawl viewport (`CRAWL_VIEWPORT_WIDTH/HEIGHT`, default
-`1440x900`); `mobile` is `390x844`. Process environment variables now override `.env`
-values in `src/config.ts`.
-
-Filter verification to specific viewports (repairs and reports only touch what was
-checked):
-
-```bash
-npm run cloner -- verify <clone-id> --viewport mobile
-npm run cloner -- verify <clone-id> --viewport desktop,tablet
-npm run cloner -- test <clone-id> --viewport 390x844
-
-# Stop at the first failing route and skip the repair loop
-npm run cloner -- verify <clone-id> --fail-fast
-npm run cloner -- test <clone-id> --fail-fast
-```
-
-**Body-hash API matching:** non-GET XHR/fetch captures record `sha256(requestBody).slice(0,16)`.
-`api-routes.json` stores exact `METHOD path#hash` entries plus the first-seen
-`METHOD path` fallback, and the static server reads the incoming body to pick the
-matching reply (wrong body falls back to the first-seen mock for that route).
-
-**Contact sheet repair highlighting:** repaired routes get an amber card accent, a
-`REPAIRED` badge, the list of repair actions taken, and the diff panel outlined in
-amber with an `after repair` caption.
-
-### Advanced Options
-
-```bash
-# With authentication cookies
-npm run cloner -- https://app.example.com \
-  --auth-cookies '[{"name":"session","value":"abc123","domain":"app.example.com"}]'
-
-# Resume from existing job
-npm run cloner -- https://example.com --resume <job-uuid>
-
-# Skip phases
-npm run cloner -- https://example.com --skip-crawl --skip-verify
-
-# Verification only on existing output
-npm run cloner -- https://example.com --verify-only
-
-# Custom output directory
-npm run cloner -- https://example.com -o ./my-clone
-```
-
-### CLI Options
-
-| Option | Description | Default |
-|--------|-------------|---------|
-| `<url>` | Seed URL to clone (omit for interactive console) | Required for one-shot clone |
-| `--full` | Clone all discoverable pages up to the page cap (default 2000) | false |
-| `--pages <spec>` | `all`, `first:N`, `first:auto`, `N`, `A-B`, `1,3,5`, or `/path,/other` (range/list use the estimate candidate list) | all |
-| `-p, --max-pages <n\|auto>` | Maximum pages to crawl, or `auto` to size from the site estimate | 50 (2000 with `--full`) |
-| `-d, --max-depth` | Maximum crawl depth | 3 (50 with `--full`) |
-| `--include <patterns...>` | Only crawl URLs matching any regex/substring | [] |
-| `--exclude <patterns...>` | Never crawl URLs matching any regex/substring | [] |
-| `--viewports <list>` | Screenshot viewports (`desktop,mobile,tablet`) | `desktop,mobile` |
-| `--concurrency <n>` | Parallel browser tabs | 3 |
-| `--fail-fast` | Verification: stop at first failing route, skip repairs | false |
-| `--serve` / `--port <n>` | Serve the clone after it completes | false / auto |
+## CLI Reference
 
 ### Commands
 
-| Command | Description |
-|---------|-------------|
-| `cloner [url] [options]` / `cloner clone <url>` | Clone a site (same options) |
+| Command | What it does |
+|---|---|
+| `cloner [url] [options]` / `cloner clone <url>` | Clone a site |
 | `cloner menu` (alias `wizard`) | Interactive console |
 | `cloner estimate <url>` | Probe sitemaps + homepage links without cloning (`--json`, `--preview <n>`) |
 | `cloner run [clone-id]` | Serve a mirrored clone locally; no id opens a picker |
 | `cloner serve [clone-id]` | Same as `run` |
-| `cloner verify <clone-id>` | Re-run visual verification (`--viewport`, `--fail-fast`) |
-| `cloner test <clone-id>` | Verify a clone (mirror verifier or legacy test runner) |
-| `cloner list` | List workspaces (status, pages, size, runnable, created, URL) |
-| `cloner prune` | Delete old/failed workspaces |
-| `--allowed-domains` | Additional allowed domains | [] |
-| `--blocked-paths` | Paths to block | [] |
-| `--blocked-patterns` | Regex patterns to block | [] |
-| `--auth-cookies` | Auth cookies as JSON | [] |
-| `-o, --output-dir` | Output directory | ./workspace/output-app |
-| `--dry-run` | Run without changes | false |
-| `-v, --verbose` | Verbose logging | false |
-| `--resume` | Resume from job ID | - |
-| `--skip-crawl` | Skip crawling | false |
-| `--skip-analyze` | Skip analysis | false |
-| `--skip-generate` | Skip generation | false |
-| `--skip-verify` | Skip verification | false |
-| `--verify-only` | Run verification only | false |
-| `--engine` | `mirror` (static snapshot) or `macro` (Next.js synthesis) | `mirror` |
-| `--test-run` / `--no-test-run` | Verify the clone after generation | `true` |
+| `cloner verify <clone-id>` | Re-run visual verification (`--viewport <list>`, `--fail-fast`) |
+| `cloner test <clone-id>` | Verify a clone (mirror verifier, or legacy test runner) |
+| `cloner list` | List workspaces; `--json` for machine-readable output |
+| `cloner prune` | Delete old/failed workspaces (`--older-than 7 --keep 3 --failed`) |
 
-## Output Structure
+Clone IDs accept an exact id or any unique prefix/substring, e.g. `run iub` resolves `iub.ac.bd-my...` when unambiguous.
+
+### Clone Options
+
+| Option | Description | Default |
+|---|---|---|
+| `--full` | Clone all discoverable pages up to the cap | `false` |
+| `--pages <spec>` | `all`, `first:N`, `first:auto`, `N`, `A-B`, `1,3,5`, or `/path,/other` | `all` |
+| `-p, --max-pages <number\|auto>` | Max pages, or `auto` to size from the site estimate | `50` (`2000` with `--full`) |
+| `-d, --max-depth <number>` | Max link depth | `3` (`50` with `--full`) |
+| `--include <patterns...>` | Only crawl URLs matching any regex/substring | `[]` |
+| `--exclude <patterns...>` | Never crawl matching URLs | `[]` |
+| `--viewports <list>` | Screenshot viewports: `desktop,mobile,tablet` | env `desktop,mobile` |
+| `--concurrency <number>` | Parallel browser tabs | `3` |
+| `--allowed-domains <domains...>` | Extra hosts treated as same-site | `[]` |
+| `--blocked-paths <paths...>` | Paths never crawled | `[]` |
+| `--blocked-patterns <patterns...>` | Regex URL blocks | `[]` |
+| `--auth-cookies <json>` | Cookies as JSON array for authenticated pages | `[]` |
+| `--resume <clone-id>` | Resume from an existing workspace | — |
+| `--skip-crawl`, `--skip-analyze`, `--skip-generate`, `--skip-verify` | Skip phases | `false` |
+| `--verify-only` | Verification only on existing output | `false` |
+| `--test-run` / `--no-test-run` | Verify the clone after mirroring | `true` |
+| `--fail-fast` | Verification: stop at first failing route, skip repair | `false` |
+| `--serve` / `--port <number>` | Serve after clone completes | `false` / auto |
+| `--engine <mirror\|macro>` | Clone engine | `mirror` |
+| `--dry-run`, `-v, --verbose`, `-o, --output-dir <path>` | Legacy/general options | — |
+
+### Examples
+
+```bash
+# Full-site clone
+npm run cloner -- clone https://example.com --full --max-pages 500
+
+# Desktop-only slice of pages 2–3
+npm run cloner -- clone https://example.com --pages 2-3 --viewports desktop --concurrency 2
+
+# Only certain paths
+npm run cloner -- clone https://example.com --pages /about,/admission
+
+# Verify mobile only, stop on first failure
+npm run cloner -- verify <clone-id> --viewport mobile --fail-fast
+
+# Serve a clone on a fixed port
+npm run cloner -- run <clone-id> --port 4500
+
+# List workspaces as JSON
+npm run cloner -- list --json
+
+# Remove anything older than 7 days but keep newest 3
+npm run cloner -- prune --older-than 7 --keep 3
+```
+
+---
+
+## How It Works
+
+### Mirror pipeline (default)
+
+1. **Estimate** (when scope needs it) — reads `robots.txt`, sitemap indexes and homepage anchors to produce an ordered candidate list and page estimate.
+2. **Crawl** — Playwright renders each page at every selected viewport; saves rendered DOM, screenshots, network captures and page metadata under `raw/`.
+3. **Analyze** — builds `spec/site-spec.json` with pages, design tokens, CSS variables and routes.
+4. **Mirror** — rewrites HTML/CSS to local `_assets/`, downloads assets, captures same-origin XHR/fetch responses under `snapshot/api/`, writes `routes.json`, `api-routes.json` and `assets.json`. SPA shells and section prefix fallbacks are detected.
+5. **Verify** — serves the snapshot, re-captures each route at each captured viewport, pixel-compares against original screenshots, checks titles, console errors and failed local requests. Runs a bounded repair pass (restore missing assets, patch titles) and writes `verification/verification-report.json` plus `verification/contact-sheet.html`.
+
+### Multi-viewport capture and verification
+
+- `desktop` uses `CRAWL_VIEWPORT_WIDTH/HEIGHT` (default `1440x900`)
+- `mobile` is `390x844`
+- `tablet` is `768x1024`
+
+Each captured viewport gets its own clone/diff screenshots and a route passes only at the viewports checked. Verification can be filtered with `--viewport`; repairs and reports only touch what was checked.
+
+### API mirroring
+
+- Same-origin XHR/fetch responses are saved per `METHOD path+query`.
+- Non-GET captures record `sha256(requestBody).slice(0,16)`; `api-routes.json` stores exact `METHOD path#hash` entries plus a first-seen `METHOD path` fallback.
+- The static server reads incoming POST bodies and selects the matching mock; wrong/unknown bodies fall back to the first-seen entry; uncaptured non-GET requests return `405`.
+
+### Contact sheet
+
+`verification/contact-sheet.html` is an offline gallery of original / clone / diff screenshots per route and viewport. Repaired routes get an amber accent and a `REPAIRED` badge with the actions taken.
+
+---
+
+## Workspace Layout
 
 ```
 workspace/<clone-id>/
-├── manifest.json           # status, engine, artifact paths, mirror stats
-├── raw/                    # Raw crawl artifacts per page
-│   ├── pages/<slug>/
-│   │   ├── page-spec.json
-│   │   └── page.html
-│   └── screenshots/        # Original full-page captures (baseline)
+├── manifest.json               # status, engine, scope, artifact paths, mirror stats
+├── raw/
+│   ├── pages/<slug>/           # rendered page.html + page-spec.json
+│   └── screenshots/            # original full-page screenshots per viewport
 ├── spec/
-│   └── site-spec.json      # Compact IR: pages, design tokens, CSS variables
-├── snapshot/               # Self-contained mirror (default engine)
-│   ├── routes.json         # Route map (+ "*" for SPA shell when detected)
-│   ├── assets.json         # original URL -> local path
+│   └── site-spec.json          # pages, design tokens, CSS variables, routes
+├── snapshot/                   # runnable static mirror
+│   ├── routes.json             # route map (+ "*" SPA shell when detected)
+│   ├── api-routes.json         # captured API responses
+│   ├── assets.json             # original URL -> local asset path
+│   ├── assets-failed.json      # downloads that failed and why
+│   ├── api/                    # mock response bodies
 │   ├── pages/<slug>/index.html
 │   ├── _assets/<host>/...
 │   └── screenshots/
-├── verification/
-│   ├── clone-*.png         # Re-captured screenshots
-│   ├── diff-*.png          # Visual diffs
-│   └── verification-report.json
-└── mirror/                 # Legacy synthesis output path (macro engine)
-    ├── app/
-    │   ├── layout.tsx
-    │   ├── page.tsx
-    │   ├── api/
-    │   └── <routes>/
-    ├── components/
-    │   ├── ui/             # Atomic components (Button, Input, Card...)
-    │   ├── layout/         # Layout components (Header, Footer, Container...)
-    │   ├── composite/      # Composite components (Dropdown, Tabs, Modal...)
-    │   └── sections/       # Page sections (Hero, Features, Pricing...)
-    ├── lib/
-    │   ├── api/            # API client functions
-    │   ├── mocks/          # Mock data fixtures
-    │   └── utils.ts
-    ├── styles/
-    │   ├── globals.css
-    │   └── variables.css   # CSS custom properties from design tokens
-    ├── public/assets/      # Downloaded images, fonts, SVGs
-    ├── tailwind.config.ts  # Generated from design tokens
-    ├── tsconfig.json
-    ├── next.config.js
-    └── package.json
+└── verification/
+    ├── clone-*.png             # clone screenshots per route/viewport
+    ├── diff-*.png              # pixel diffs
+    ├── verification-report.json
+    └── contact-sheet.html
 ```
 
-## SiteSpec (Intermediate Representation)
+Clone statuses in `manifest.json`: `pending`, `crawling`, `analyzing`, `generating`, `testing`, `completed`, `failed`.
 
-The core data structure capturing everything about the target site:
+---
 
-```typescript
-interface SiteSpec {
-  version: "1.0.0";
-  jobId: string;
-  seedUrl: string;
-  baseUrl: string;
-  domain: string;
-  crawledAt: string;
-  
-  designTokens: DesignTokens;      // Colors, fonts, spacing, shadows, radii, breakpoints, z-indices, transitions
-  pages: PageSpec[];               // Per-page DOM, screenshots, assets, network, console
-  routes: PageRoute[];             // Routing graph with dynamic params
-  components: Component[];         // Identified components with instances
-  layoutZones: LayoutZone[];       # Shared layouts (header, footer, sidebar...)
-  assets: Asset[];                 # All images, fonts, SVGs with local paths
-  apiEndpoints: ApiEndpoint[];     # Intercepted APIs with inferred TS types
-  metadata: { ... };               # Counts, durations, errors
-}
+## Configuration
+
+Copy `.env.example` to `.env` if you want to override defaults. Process environment variables take precedence over `.env`. Common ones:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CRAWL_MAX_CONCURRENCY` | `3` | Parallel browser tabs |
+| `CRAWL_VIEWPORT_WIDTH/HEIGHT` | `1440` / `900` | Desktop viewport |
+| `CRAWL_SCREENSHOT_VIEWPORTS` | `desktop,mobile` | Viewports captured |
+| `CRAWL_REQUEST_TIMEOUT` | `30000` | Per-request timeout (ms) |
+| `CRAWL_NAVIGATION_TIMEOUT` | `60000` | Page navigation timeout (ms) |
+| `VERIFY_PIXELMATCH_THRESHOLD` | `0.1` | Pixelmatch color threshold |
+| `VERIFY_MAX_VISUAL_DIFF` | `0.05` | Allowed visual difference ratio |
+| `VERIFY_CONSOLE_ERRORS_ALLOWED` | `0` | Console errors tolerated |
+| `VERIFY_NETWORK_ERRORS_ALLOWED` | `0` | Failed requests tolerated |
+| `ASSET_MAX_SIZE_MB` | `10` | Max downloaded asset size |
+| `WORKSPACE_ROOT` | `./workspace` | Where clone workspaces live |
+| `WORKSPACE_MAX_TOTAL_MB` | `500` | Per-workspace size cap before the clone aborts |
+| `LOG_LEVEL` / `LOG_PRETTY` | `info` / `true` | Logging |
+
+Secrets (`.env`) and cloned sites (`workspace/`) are git-ignored and never committed.
+
+---
+
+## Local Test Fixture
+
+The repository ships with a small fixture site and server for smoke tests:
+
+```bash
+# Terminal 1 — start fixture server (default http://127.0.0.1:4310)
+node tests/fixture-server.mjs
+
+# Terminal 2 — clone and verify the fixture
+npm run cloner -- clone http://127.0.0.1:4310/ --viewports desktop --concurrency 2
+npm run cloner -- run <clone-id>
+npm run cloner -- verify <clone-id> --viewport desktop
 ```
 
-## Generation Pipeline
+`tests/fixture-spa` provides an SPA-shell fixture for fallback testing.
 
-The generator runs in phases with dependencies:
-
-1. **Architecture** → Creates architecture specification from SiteSpec
-2. **Design System** → Tailwind config, CSS variables, global styles, ThemeProvider
-3. **Atomic Components** → Button, Input, Card, Badge, Avatar, Icon
-4. **Layout Components** → Container, Grid, Header, Footer, Navigation, Sidebar
-5. **Composite Components** → Dropdown, Tabs, Accordion, Modal, Toast
-6. **Section Components** → Hero, Features, Pricing, Testimonials, CTA
-7. **API Routes** → Next.js route handlers with Zod validation + mock data
-8. **Pages** → App Router pages with data fetching
-9. **Configuration** → package.json, tsconfig, next.config, eslint, prettier
-10. **Assets** → Copied to public/assets with manifest
-
-## Verification & Repair Loop
-
-The verifier:
-1. Starts Next.js dev server
-2. Captures screenshots at multiple viewports (desktop, tablet, mobile)
-3. Compares against original using pixelmatch
-4. Audits console errors, network failures, DOM structure, computed styles
-5. Generates repair actions (fix-style, fix-code, fix-asset, fix-api, rebuild-*)
-6. Applies automated fixes
-6. Repeats until passing or max iterations reached
-
-## Ethics & Constraints
-
-- Only extracts **publicly observable** client-side structure, styling, assets, and public API response shapes
-- Never bypasses authentication, scrapes private user data, or circumvents access controls
-- Requires explicit authorized session cookies for authenticated areas
-- Respects `robots.txt` by default (configurable)
-- Rate limits and concurrency controls built-in
+---
 
 ## Development
 
 ```bash
-# Type checking
-npm run typecheck
-
-# Linting
-npm run lint
-
-# Tests
-npm run test
-
-# Development mode with auto-reload
-npm run dev
+npm run typecheck     # tsc --noEmit
+npm run build         # tsc -> dist/
+npm run dev           # tsx watch src/cli.ts
+npm test              # vitest run (if test files are present)
 ```
 
-## Extending
+---
 
-### Custom Agent Prompts
+## Project Structure
 
-Modify `src/agent/prompts.ts` to customize generation behavior for specific frameworks or patterns.
+```
+src/
+├── cli.ts                      # CLI entrypoint + commands
+├── cli-interactive.ts          # Interactive console (wizard, pickers, LineQueue)
+├── cli-options.ts              # Shared CLI request/result types
+├── config.ts                   # Zod-validated configuration
+├── types/site-spec.ts          # SiteSpec schemas
+├── crawler/
+│   ├── browser-pool.ts         # Playwright browser/context pool
+│   ├── url-normalizer.ts       # Canonicalization, dedup, filtering
+│   ├── page-harvester.ts       # DOM capture, screenshots, metadata
+│   ├── network-interceptor.ts  # XHR/fetch/GraphQL capture
+│   ├── crawl-orchestrator.ts   # BFS crawl loop
+│   ├── site-estimate.ts        # robots.txt/sitemap/homepage pre-probe
+│   └── page-plan.ts            # --pages / --full / include scope planning
+├── analyzer/                   # Design tokens, layout zones, assets, spec builder
+├── mirror/
+│   ├── mirror-builder.ts       # Static snapshot builder (HTML/CSS/API rewrite)
+│   └── server.ts               # Static server, route fallback, API + asset mocks
+├── agent/
+│   ├── mirror-verifier.ts      # Pixel verification + repair loop
+│   ├── verifier.ts             # Legacy macro-engine verifier
+│   ├── test-runner.ts          # Legacy test runner
+│   ├── generator.ts            # Legacy Next.js synthesis pipeline
+│   ├── prompts.ts              # Agent system prompts
+│   └── tools.ts                # File/shell/screenshot tools
+└── utils/                      # DOM compressor, schema inferrer
 
-### Additional Component Types
+tests/
+├── fixture-server.mjs          # Local fixture server
+├── fixture/                    # Multi-page static fixture
+└── fixture-spa/                # SPA fixture
+```
 
-Add new component generators in `src/agent/generator.ts` following the existing patterns.
+---
 
-### New Verification Checks
+## Limitations
 
-Extend `src/agent/verifier.ts` with additional comparison logic.
+- Mirror clones are static snapshots plus recorded API mocks; they do not include a real backend, database, auth system or live data.
+- Forms and mutations only work where the original call was captured during the crawl.
+- Verification compares screenshots at exact dimensions; a full-page height difference currently fails the route as a dimension mismatch even when the rendered page is visually close.
+- Heavily bot-protected, login-gated or WebSocket-driven sites need auth cookies or manual extension; WebSocket traffic is not replayed.
+- External third-party requests (analytics, embeds) may fail offline or be blocked; the mirror only guarantees same-origin assets.
+- `robots.txt` is respected by default.
+
+---
 
 ## License
 

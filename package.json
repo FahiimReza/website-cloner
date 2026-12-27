@@ -26,8 +26,16 @@
     "design-system-extraction",
     "autonomous-agent"
   ],
-  "author": "",
+  "author": "FahiimReza",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FahiimReza/website-cloner.git"
+  },
+  "bugs": {
+    "url": "https://github.com/FahiimReza/website-cloner/issues"
+  },
+  "homepage": "https://github.com/FahiimReza/website-cloner#readme",
   "dependencies": {
     "commander": "^12.1.0",
     "zod": "^3.23.8",
