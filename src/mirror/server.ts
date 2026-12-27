@@ -87,6 +87,13 @@ export async function startStaticServer(options: StaticServerOptions): Promise<S
     routes = {};
   }
 
+  let apiRoutes: Record<string, string> = {};
+  try {
+    apiRoutes = JSON.parse(await fs.readFile(path.join(rootDir, "api-routes.json"), "utf-8"));
+  } catch {
+    apiRoutes = {};
+  }
+
   const sendFile = async (res: http.ServerResponse, filePath: string, method: string, extraHeaders: Record<string, string> = {}) => {
     const stat = await fs.stat(filePath);
     const ext = path.extname(filePath).toLowerCase();
@@ -152,6 +159,16 @@ export async function startStaticServer(options: StaticServerOptions): Promise<S
       }
       const urlObj = new URL(req.url || "/", `http://${host}:${port}`);
       let pathname = decodeURIComponent(urlObj.pathname);
+
+      // Captured GET XHR/fetch responses: exact path+query first, then bare path.
+      const apiFile = apiRoutes[pathname + urlObj.search] || apiRoutes[pathname];
+      if (apiFile) {
+        const target = safeJoin(rootDir, apiFile);
+        if (target && fsSync.existsSync(target)) {
+          await sendFile(res, target, method, { "x-mirror-api": "static" });
+          return;
+        }
+      }
 
       // Route table from the snapshot: exact, clean URL, .html, /index.html.
       const htmlRoute = resolveHtmlRoute(pathname);

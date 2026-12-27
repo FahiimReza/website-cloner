@@ -110,6 +110,7 @@ export class CrawlOrchestrator {
       clickInteractiveElements: this.options.config.clickInteractiveElements,
       captureScreenshots: this.options.config.captureScreenshots,
       screenshotFullPage: this.options.config.screenshotFullPage,
+      screenshotViewports: this.options.config.screenshotViewports,
       blockResources: this.options.config.blockResources,
     });
 

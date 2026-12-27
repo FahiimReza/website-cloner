@@ -108,8 +108,21 @@ the built-in server handles clean URLs (`/about` → `/about.html`), section pre
 `routes.json`). Verification boots the snapshot, pixel-compares every route against the
 original crawl screenshot, checks titles / console errors / failed local requests, and
 runs a bounded repair loop that restores missing assets and patches titles before
-re-checking failed routes. The legacy synthesis pipeline remains available with
-`--engine macro`.
+re-checking failed routes. Captured same-origin GET XHR/fetch responses are written
+under `snapshot/api/` and served via `api-routes.json`, so client boot calls that
+expect JSON (countdowns, carousels, etc.) still resolve offline. The legacy synthesis
+pipeline remains available with `--engine macro`.
+
+### Multi-viewport capture and verification
+
+Set `CRAWL_SCREENSHOT_VIEWPORTS` (default `desktop,mobile`) to a comma list of
+`desktop`, `mobile`, and `tablet` (`768x1024`). Each page is captured at every selected
+viewport, the mirror copies each baseline screenshot, and the verifier checks the
+clone at every viewport the crawl captured, writing `clone-<slug>-<w>x<h>.png` and
+`diff-<slug>-<w>x<h>.png` per viewport and reporting the worst diff at route level.
+`desktop` uses the configured crawl viewport (`CRAWL_VIEWPORT_WIDTH/HEIGHT`, default
+`1440x900`); `mobile` is `390x844`. Process environment variables now override `.env`
+values in `src/config.ts`.
 
 ### Advanced Options
 

@@ -47,6 +47,7 @@ export const CrawlerConfigSchema = z.object({
   captureScreenshots: z.boolean().default(true),
   screenshotFullPage: z.boolean().default(true),
   screenshotViewports: z.array(z.string()).default(["desktop", "mobile"]),
+  // (desktop uses the desktop viewport; mobile/tablet are named presets) — override via CRAWL_SCREENSHOT_VIEWPORTS
   respectRobotsTxt: z.boolean().default(true),
   followRedirects: z.boolean().default(true),
   maxRedirects: z.number().int().positive().default(10),
@@ -223,7 +224,11 @@ export const FullConfigSchema = CliConfigSchema.extend({
 export type FullConfig = z.infer<typeof FullConfigSchema>;
 
 function loadEnvFile(envPath: string): Record<string, string> {
+  // Process environment overrides .env so shell overrides (CI, one-off runs) take effect.
   const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value === "string" && value.length > 0) env[key] = value;
+  }
   try {
     const content = fs.readFileSync(envPath, "utf-8");
     for (const line of content.split("\n")) {
@@ -233,7 +238,7 @@ function loadEnvFile(envPath: string): Record<string, string> {
         if (idx > 0) {
           const key = trimmed.slice(0, idx).trim();
           const value = trimmed.slice(idx + 1).trim().replace(/^["']|["']$/g, "");
-          env[key] = value;
+          if (!(key in env)) env[key] = value;
         }
       }
     }
@@ -304,6 +309,10 @@ export function loadConfig(cliArgs: Partial<CliConfig> = {}): FullConfig {
         isLandscape: false,
       },
       userAgent: getEnvString(envVars, "CRAWL_USER_AGENT", "Mozilla/5.0 (compatible; SiteCloner/1.0; +https://github.com/site-cloner)"),
+      screenshotViewports: getEnvString(envVars, "CRAWL_SCREENSHOT_VIEWPORTS", "desktop,mobile")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
     },
     analyzer: {
       colorClusterThreshold: getEnvInt(envVars, "ANALYZER_COLOR_CLUSTER_THRESHOLD", 12),

@@ -23,6 +23,7 @@ export interface MirrorRoute {
   file: string;
   title?: string;
   screenshot?: string;
+  screenshots?: string[];
 }
 
 export interface MirrorResult {
@@ -232,12 +233,8 @@ class AssetStore {
         continue;
       }
       let changed = false;
-      const urlRegex = /url\(\s*(['"]?)([^'")]+)\1\s*\)/g;
-      const urls: Array<{ full: string; target: string; quote: string }> = [];
+      const urls = extractCssUrls(css);
       let m: RegExpExecArray | null;
-      while ((m = urlRegex.exec(css)) !== null) {
-        urls.push({ full: m[0], target: m[2].trim(), quote: m[1] || "" });
-      }
       const importRegex = /@import\s+(?:url\(\s*)?(['"]?)([^'")\s;]+)\1\s*\)?/g;
       const imports: Array<{ full: string; target: string }> = [];
       while ((m = importRegex.exec(css)) !== null) {
@@ -298,6 +295,20 @@ async function mapPool<T, R>(items: T[], concurrency: number, fn: (item: T) => P
   });
   await Promise.all(workers);
   return results;
+}
+
+/** Quoted url() may legally contain parentheses, e.g. `photo(1).jpg`. */
+function extractCssUrls(css: string): Array<{ full: string; target: string; quote: string }> {
+  const out: Array<{ full: string; target: string; quote: string }> = [];
+  const re = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s'"]+))\s*\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(css)) !== null) {
+    const target = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+    if (!target) continue;
+    const quote = m[1] !== undefined ? '"' : m[2] !== undefined ? "'" : "";
+    out.push({ full: m[0], target, quote });
+  }
+  return out;
 }
 
 const SRCSET_SPLIT = /\s*,\s*(?=(?:https?:|\/|\.|data:))/;
@@ -411,10 +422,7 @@ export class MirrorBuilder {
 
         // Inline style attributes and <style> blocks: rewrite absolute/root url() to local.
         const rewriteCssText = async (css: string, base: string): Promise<string> => {
-          const urls: Array<{ full: string; target: string }> = [];
-          const re = /url\(\s*(['"]?)([^'")]+)\1\s*\)/g;
-          let m: RegExpExecArray | null;
-          while ((m = re.exec(css)) !== null) urls.push({ full: m[0], target: m[2].trim() });
+          const urls = extractCssUrls(css);
           for (const item of urls) {
             if (item.target.startsWith("data:") || item.target.startsWith("#")) continue;
             const local = await store.ensure(item.target, base);
@@ -452,16 +460,62 @@ export class MirrorBuilder {
         });
         $("base").remove();
 
+        // Inline JSON state and script-built URLs can reference assets by root-relative path.
+        // Replace known original paths outside existing /_assets/ URLs with their local copies.
+        let outputHtml = $.html();
+        const mapping = store.getMapping();
+        const originPaths = new Map<string, string>();
+        for (const [originalAbs, local] of Object.entries(mapping)) {
+          try {
+            const u = new URL(originalAbs);
+            if (u.pathname.length < 6) continue;
+            originPaths.set(u.pathname + u.search, local);
+            originPaths.set(u.pathname, local);
+          } catch {
+            // ignore malformed
+          }
+        }
+        if (originPaths.size > 0) {
+          const parts = outputHtml.split(/(\/_assets\/[^\s"'`)<>\\]+)/);
+          const sortedPaths = Array.from(originPaths.entries()).sort((a, b) => b[0].length - a[0].length);
+          for (let pi = 0; pi < parts.length; pi += 2) {
+            let segment = parts[pi];
+            const inserted: string[] = [];
+            // Longest keys first so query variants win over bare paths.
+            for (const [pathKey, local] of sortedPaths) {
+              if (pathKey === "/") continue;
+              // Placeholders stop one rewrite from being re-matched by a shorter path key.
+              for (const variant of [pathKey, pathKey.replace(/\//g, "\\/")]) {
+                if (!segment.includes(variant)) continue;
+                const token = `\u0000MIRROR${inserted.length}\u0000`;
+                inserted.push(variant === pathKey ? local : local.replace(/\//g, "\\/"));
+                segment = segment.split(variant).join(token);
+              }
+            }
+            for (let i = 0; i < inserted.length; i++) {
+              segment = segment.split(`\u0000MIRROR${i}\u0000`).join(inserted[i]);
+            }
+            parts[pi] = segment;
+          }
+          outputHtml = parts.join("");
+        }
+
         await fs.mkdir(path.dirname(pageFile), { recursive: true });
-        await fs.writeFile(pageFile, $.html(), "utf-8");
+        await fs.writeFile(pageFile, outputHtml, "utf-8");
 
         let screenshotRel: string | undefined;
-        const shot = page.screenshots?.[0]?.path;
-        if (shot) {
+        const screenshotRels: string[] = [];
+        for (let si = 0; si < (page.screenshots?.length || 0); si++) {
+          const shot = page.screenshots![si];
+          if (!shot?.path) continue;
           try {
-            const shotName = `${slug}.png`;
-            await fs.copyFile(shot, path.join(snapshotDir, "screenshots", shotName));
-            screenshotRel = `screenshots/${shotName}`;
+            const vp = shot.viewport;
+            const suffix = vp ? `-${vp.width}x${vp.height}` : "";
+            const shotName = `${slug}${suffix}.png`;
+            await fs.copyFile(shot.path, path.join(snapshotDir, "screenshots", shotName));
+            const rel = `screenshots/${shotName}`;
+            screenshotRels.push(rel);
+            if (!screenshotRel) screenshotRel = rel;
           } catch {
             // screenshot optional
           }
@@ -474,6 +528,7 @@ export class MirrorBuilder {
           file: pageFileRel,
           title: page.title,
           screenshot: screenshotRel,
+          screenshots: screenshotRels,
         });
         pagesMirrored++;
       } catch (error) {
@@ -482,6 +537,38 @@ export class MirrorBuilder {
     }
 
     await store.rewriteCssUrls();
+
+    // Persist captured same-origin GET XHR/fetch responses so dynamic-looking pages
+    // keep booting without a backend (e.g. /api/countdown/all -> static JSON).
+    const apiRoutes: Record<string, string> = {};
+    const apiSeen = new Set<string>();
+    await fs.mkdir(path.join(snapshotDir, "api"), { recursive: true });
+    for (const page of pageList) {
+      for (const resp of page.networkResponses || []) {
+        if (resp.method && resp.method !== "GET") continue;
+        if (resp.resourceType && resp.resourceType !== "xhr" && resp.resourceType !== "fetch") continue;
+        if (resp.status < 200 || resp.status >= 300) continue;
+        if (typeof resp.body !== "string" || resp.body.length === 0) continue;
+        let u: URL;
+        try {
+          u = new URL(resp.url);
+        } catch {
+          continue;
+        }
+        if (u.origin !== seedOrigin) continue;
+        const exactKey = u.pathname + u.search;
+        if (apiSeen.has(exactKey)) continue;
+        apiSeen.add(exactKey);
+        const apiFile = `api/${hashShort(exactKey, 16)}.json`;
+        await fs.writeFile(path.join(snapshotDir, apiFile), resp.body, "utf-8");
+        apiRoutes[exactKey] = apiFile;
+        if (!(u.pathname in apiRoutes)) apiRoutes[u.pathname] = apiFile;
+      }
+    }
+    if (Object.keys(apiRoutes).length > 0) {
+      await fs.writeFile(path.join(snapshotDir, "api-routes.json"), JSON.stringify(apiRoutes, null, 2), "utf-8");
+      logger.info({ apiRoutes: Object.keys(apiRoutes).length }, "Static API responses captured");
+    }
 
     const routesByPath: Record<string, MirrorRoute & { kind?: string }> = {};
     for (const r of routes) routesByPath[r.path] = r;

@@ -234,9 +234,13 @@ export class NetworkInterceptor {
 
   private createEndpointFromCall(call: InterceptedCall): ApiEndpoint {
     const parsed = new URL(call.url);
-    const requestBodyObj = call.requestBody as Record<string, unknown> | undefined;
+    const rawBody = call.requestBody as unknown;
+    const requestBodyObj =
+      rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : undefined;
     const isGraphQL = (call.requestHeaders["content-type"]?.includes("application/graphql") ||
-      (requestBodyObj && "query" in requestBodyObj)) as boolean;
+      (requestBodyObj !== undefined && "query" in requestBodyObj)) as boolean;
 
     const endpoint: ApiEndpoint = {
       url: call.url,

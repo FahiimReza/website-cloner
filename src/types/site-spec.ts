@@ -477,6 +477,8 @@ export const NetworkResponseSchema = z.object({
   headers: z.record(z.string()).optional(),
   contentType: z.string().optional(),
   body: z.unknown().optional(),
+  method: z.string().optional(),
+  resourceType: z.string().optional(),
   timing: z
     .object({
       requestStart: z.number().optional(),

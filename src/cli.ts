@@ -479,9 +479,15 @@ function printMirrorReport(report: MirrorVerificationReport): void {
     const status = c.passed ? "PASS" : "FAIL";
     const diffPct = (c.visualDiffRatio * 100).toFixed(2);
     const repairTag = c.repaired ? `  [repaired: ${(c.repairActions || []).length}]` : "";
+    const vpSummary = c.viewports?.length ? `  vp=${c.viewports.map((v) => `${v.name}:${(v.visualDiffRatio * 100).toFixed(2)}%`).join(" ")}` : "";
     console.log(
-      `${status}  ${c.route.padEnd(28)} diff ${diffPct.padStart(6)}%  console ${c.consoleErrors.length}  netfail ${c.failedRequests.length}${repairTag}${c.error ? `  (${c.error})` : ""}`
+      `${status}  ${c.route.padEnd(28)} diff ${diffPct.padStart(6)}%  console ${c.consoleErrors.length}  netfail ${c.failedRequests.length}${vpSummary}${repairTag}${c.error ? `  (${c.error})` : ""}`
     );
+    if (!c.passed && c.viewports) {
+      for (const v of c.viewports.filter((x) => !x.passed)) {
+        console.log(`      @${v.name} ${v.width}x${v.height} diff ${(v.visualDiffRatio * 100).toFixed(2)}% console ${v.consoleErrors.length} netfail ${v.failedRequests.length}${v.error ? `  (${v.error})` : ""}`);
+      }
+    }
   }
   const repairSummary = report.repairIterations
     ? `  repairs ${report.repairIterations} round(s), ${report.repairActionsTotal} action(s)`

@@ -15,7 +15,15 @@ export interface PageHarvesterOptions {
   captureScreenshots: boolean;
   screenshotFullPage: boolean;
   blockResources: string[];
+  /** Named viewports to screenshot: desktop, mobile, tablet. Desktop uses options.viewport. */
+  screenshotViewports?: string[];
 }
+
+const NAMED_VIEWPORTS: Record<string, { width: number; height: number; isMobile: boolean }> = {
+  desktop: { width: 1440, height: 900, isMobile: false },
+  mobile: { width: 390, height: 844, isMobile: true },
+  tablet: { width: 768, height: 1024, isMobile: true },
+};
 
 export interface HarvestScreenshot {
   viewport: Viewport;
@@ -80,6 +88,8 @@ export interface NetworkResponse {
   headers?: Record<string, string>;
   contentType?: string;
   body?: unknown;
+  method?: string;
+  resourceType?: string;
   timing?: { requestStart?: number; responseStart?: number; responseEnd?: number };
   fromCache: boolean;
   timestamp: string;
@@ -111,6 +121,7 @@ export class PageHarvester {
   private consoleMessages: ConsoleMessage[] = [];
   private networkRequests: NetworkRequest[] = [];
   private networkResponses: NetworkResponse[] = [];
+  private pendingBodies: Promise<void>[] = [];
   private assetMap: Map<string, AssetInfo> = new Map();
 
   constructor(options: PageHarvesterOptions) {
@@ -144,15 +155,19 @@ export class PageHarvester {
       await this.triggerLazyLoad(page);
     }
 
-    const [html, elements, links, screenshots, performanceMetrics, title, description] = await Promise.all([
+    const [html, elements, links, performanceMetrics, title, description] = await Promise.all([
       page.content(),
       this.captureElements(page),
       this.captureLinks(page),
-      this.captureScreenshots(page),
       this.capturePerformanceMetrics(page),
       page.title(),
       page.locator('meta[name="description"]').first().getAttribute("content").catch(() => null),
     ]);
+    // Screenshots run after DOM capture so viewport resizes never race the element walk.
+    const screenshots = await this.captureScreenshots(page);
+    if (this.pendingBodies.length > 0) {
+      await Promise.allSettled(this.pendingBodies);
+    }
 
     return {
       url: page.url() || url,
@@ -178,6 +193,7 @@ export class PageHarvester {
     this.consoleMessages = [];
     this.networkRequests = [];
     this.networkResponses = [];
+    this.pendingBodies = [];
     this.assetMap.clear();
   }
 
@@ -211,17 +227,50 @@ export class PageHarvester {
         const len = parseInt(headers["content-length"] || "", 10);
         if (!isNaN(len)) existing.size = len;
       }
+      const resourceType = request.resourceType();
       if (response.status() >= 400) {
         this.networkResponses.push({
           url: response.url(),
           status: response.status(),
           statusText: response.statusText(),
           contentType: response.headers()["content-type"],
+          method: request.method(),
+          resourceType,
           fromCache: false,
           timestamp: new Date().toISOString(),
         });
+      } else if (
+        (resourceType === "xhr" || resourceType === "fetch") &&
+        request.method() === "GET" &&
+        response.status() >= 200 &&
+        response.status() < 300 &&
+        this.networkResponses.length + this.pendingBodies.length < 60
+      ) {
+        const ct = (response.headers()["content-type"] || "").toLowerCase();
+        if (ct.includes("json") || ct.includes("text/plain") || ct.includes("javascript")) {
+          const entry: NetworkResponse = {
+            url: response.url(),
+            status: response.status(),
+            statusText: response.statusText(),
+            contentType: response.headers()["content-type"],
+            method: request.method(),
+            resourceType,
+            fromCache: false,
+            timestamp: new Date().toISOString(),
+          };
+          this.networkResponses.push(entry);
+          this.pendingBodies.push(
+            (async () => {
+              try {
+                const text = await response.text();
+                if (text.length > 0 && text.length <= 512 * 1024) entry.body = text;
+              } catch {
+                // body already consumed or unavailable
+              }
+            })()
+          );
+        }
       }
-      void request;
     });
 
     page.on("requestfailed", (request) => {
@@ -377,26 +426,51 @@ export class PageHarvester {
 
   private async captureScreenshots(page: Page): Promise<HarvestScreenshot[]> {
     if (!this.options.captureScreenshots) return [];
-    try {
-      const buffer = await page.screenshot({
-        fullPage: this.options.screenshotFullPage,
-        type: "png",
-      });
-      const png = await import("pngjs");
+    const names = this.options.screenshotViewports?.length ? this.options.screenshotViewports : ["desktop"];
+    const base = this.options.viewport;
+    const shots: HarvestScreenshot[] = [];
+    const png = await import("pngjs");
+
+    const snap = async (viewport: Viewport): Promise<void> => {
+      const buffer = await page.screenshot({ fullPage: this.options.screenshotFullPage, type: "png" });
       const image = png.PNG.sync.read(buffer);
-      return [
-        {
-          viewport: this.options.viewport,
-          fullPage: this.options.screenshotFullPage,
-          timestamp: new Date().toISOString(),
-          dimensions: { width: image.width, height: image.height },
-          devicePixelRatio: this.options.viewport.deviceScaleFactor,
-          buffer,
-        },
-      ];
+      shots.push({
+        viewport,
+        fullPage: this.options.screenshotFullPage,
+        timestamp: new Date().toISOString(),
+        dimensions: { width: image.width, height: image.height },
+        devicePixelRatio: viewport.deviceScaleFactor,
+        buffer,
+      });
+    };
+
+    try {
+      if (names.includes("desktop")) {
+        await snap(base);
+      }
+      for (const name of names) {
+        if (name === "desktop") continue;
+        const preset = NAMED_VIEWPORTS[name];
+        if (!preset) continue;
+        const vp: Viewport = {
+          ...base,
+          width: preset.width,
+          height: preset.height,
+          deviceScaleFactor: 1,
+          isMobile: preset.isMobile,
+          hasTouch: preset.isMobile,
+        };
+        await page.setViewportSize({ width: vp.width, height: vp.height });
+        await page.waitForTimeout(300);
+        await snap(vp);
+      }
+      return shots;
     } catch (error) {
       logger.warn({ error: String(error) }, "Screenshot capture failed");
-      return [];
+      return shots;
+    } finally {
+      // Restore the crawl viewport for any follow-up reads on the same page.
+      await page.setViewportSize({ width: base.width, height: base.height }).catch(() => {});
     }
   }
 

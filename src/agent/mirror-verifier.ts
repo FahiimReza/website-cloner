@@ -22,6 +22,26 @@ export interface MirrorVerifierOptions {
   maxRepairAttempts?: number;
 }
 
+export interface ViewportCheckResult {
+  name: string;
+  width: number;
+  height: number;
+  passed: boolean;
+  visualDiffRatio: number;
+  pixelsDifferent?: number;
+  totalPixels?: number;
+  dimensionsMatch?: boolean;
+  originalDimensions?: { width: number; height: number };
+  cloneDimensions?: { width: number; height: number };
+  consoleErrors: string[];
+  failedRequests: string[];
+  externalRequests?: string[];
+  externalConsoleErrors?: string[];
+  cloneScreenshot?: string;
+  diffImage?: string;
+  error?: string;
+}
+
 export interface MirrorRouteCheck {
   url: string;
   route: string;
@@ -30,6 +50,7 @@ export interface MirrorRouteCheck {
   titleMatch: boolean;
   originalTitle?: string;
   cloneTitle?: string;
+  /** Worst visual diff across all verified viewports. */
   visualDiffRatio: number;
   pixelsDifferent?: number;
   totalPixels?: number;
@@ -46,6 +67,7 @@ export interface MirrorRouteCheck {
   error?: string;
   repaired?: boolean;
   repairActions?: string[];
+  viewports?: ViewportCheckResult[];
 }
 
 export interface MirrorVerificationReport {
@@ -76,6 +98,12 @@ interface RouteEntry {
   path: string;
   title?: string;
   kind?: string;
+}
+
+const NAMED_LABELS: Record<number, string> = { 1440: "desktop", 390: "mobile", 768: "tablet" };
+
+function viewportLabel(width: number, height: number): string {
+  return NAMED_LABELS[width] || `${width}x${height}`;
 }
 
 async function loadRawPages(rawDir: string): Promise<RawPage[]> {
@@ -114,7 +142,6 @@ function originalFromLocal(localPath: string, pageUrl: string): string | null {
   if (!m) return null;
   let hostKey = m[1];
   const rest = m[2].split("/").map((seg) => {
-    // Mirror sanitizes query into __q<hash> and duplicate suffixes into __<hash>; strip them.
     return seg.replace(/__q[0-9a-f]{6}(?=\.[^.]*$|$)/i, "").replace(/__[0-9a-f]{6}(?=\.[^.]*$|$)/i, "");
   });
   const portMatch = hostKey.match(/^(.*)_(\d+)$/);
@@ -127,16 +154,37 @@ function originalFromLocal(localPath: string, pageUrl: string): string | null {
   }
 }
 
+function ensureLeadingSlash(p: string): string {
+  if (/^https?:\/\//i.test(p)) return new URL(p).pathname;
+  return p.startsWith("/") ? p : "/" + p;
+}
+
 class MirrorChecker {
   private options: MirrorVerifierOptions;
   private server: StaticServerHandle;
   private context: BrowserContext;
-  routeCache = new Map<string, string>();
 
   constructor(options: MirrorVerifierOptions, server: StaticServerHandle, context: BrowserContext) {
     this.options = options;
     this.server = server;
     this.context = context;
+  }
+
+  private baselinesFor(page: RawPage): Array<{ path?: string; width: number; height: number }> {
+    const out: Array<{ path?: string; width: number; height: number }> = [];
+    const seen = new Set<string>();
+    for (const shot of page.screenshots || []) {
+      const vp = shot.viewport;
+      if (!vp) continue;
+      const key = `${vp.width}x${vp.height}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ path: shot.path, width: vp.width, height: vp.height });
+    }
+    if (out.length === 0) {
+      out.push({ path: undefined, width: this.options.viewport.width, height: this.options.viewport.height });
+    }
+    return out;
   }
 
   async check(page: RawPage, routeEntry: RouteEntry): Promise<MirrorRouteCheck> {
@@ -151,141 +199,177 @@ class MirrorChecker {
       failedRequests: [],
       externalRequests: [],
       externalConsoleErrors: [],
+      viewports: [],
     };
-    const serverOrigin = new URL(this.server.url).origin;
-    const localPage: Page = await this.context.newPage();
-    try {
-      localPage.on("console", (msg) => {
-        if (msg.type() !== "error") return;
-        const loc = msg.location()?.url || "";
-        const isLocal = loc === "" || loc.startsWith(this.server.url) || loc.startsWith("/");
-        if (!isLocal && /^https?:/i.test(loc)) {
-          check.externalConsoleErrors!.push(`${loc}: ${msg.text().slice(0, 200)}`);
-        } else {
-          check.consoleErrors.push(msg.text().slice(0, 300));
-        }
-      });
-      localPage.on("pageerror", (err) => check.consoleErrors.push(`pageerror: ${String(err).slice(0, 300)}`));
-      localPage.on("requestfailed", (req) => {
-        let local = false;
-        try {
-          local = new URL(req.url()).origin === serverOrigin;
-        } catch {
-          local = false;
-        }
-        const line = `${req.method()} ${req.url()} (${req.failure()?.errorText || "failed"})`;
-        if (local) check.failedRequests.push(line);
-        else if (/^https?:/i.test(req.url())) check.externalRequests!.push(line);
-      });
-      localPage.on("response", (res) => {
-        if (res.status() < 400) return;
-        let local = false;
-        try {
-          local = new URL(res.url()).origin === serverOrigin;
-        } catch {
-          local = false;
-        }
-        const line = `${res.status()} ${res.url()}`;
-        if (local) check.failedRequests.push(line);
-        else if (/^https?:/i.test(res.url())) check.externalRequests!.push(line);
-      });
 
-      const response = await localPage.goto(this.server.url + ensureLeadingSlash(routeEntry.path), {
-        waitUntil: "networkidle",
-        timeout: 30000,
-      });
-      check.httpStatus = response?.status();
+    const slug = routeEntry.path === "/" ? "root" : routeEntry.path.replace(/^\/+|\/+$/g, "").replace(/[^a-zA-Z0-9._-]+/g, "_");
+    const baselines = this.baselinesFor(page);
 
-      // Wait for webfonts, lazy images, and layout to settle before the snapshot.
-      await localPage.waitForTimeout(200);
-      await localPage
-        .evaluate(async () => {
-          try {
-            const fonts = (document as any).fonts;
-            if (fonts?.ready) await fonts.ready;
-          } catch {
-            // fonts API unavailable
-          }
-          const images = Array.from(document.images || []);
-          await Promise.all(
-            images.map((img) =>
-              img.complete
-                ? Promise.resolve()
-                : new Promise<void>((resolve) => {
-                    const done = () => resolve();
-                    img.addEventListener("load", done, { once: true });
-                    img.addEventListener("error", done, { once: true });
-                    setTimeout(done, 3000);
-                  })
-            )
-          );
-        })
-        .catch(() => {});
-      await localPage.waitForTimeout(150);
-
-      check.cloneTitle = await localPage.title();
-      check.titleMatch = (page.title || "").trim() === (check.cloneTitle || "").trim();
-
-      const slug = routeEntry.path === "/" ? "root" : routeEntry.path.replace(/^\/+|\/+$/g, "").replace(/[^a-zA-Z0-9._-]+/g, "_");
-      const cloneShotPath = path.join(this.options.verificationDir, `clone-${slug}.png`);
-      await localPage.screenshot({ path: cloneShotPath, fullPage: this.options.captureFullPage, type: "png" });
-      check.cloneScreenshot = cloneShotPath;
-
-      const originalShotPath = page.screenshots?.[0]?.path;
-      if (!originalShotPath) {
-        check.error = "no original screenshot for baseline comparison";
-        check.passed = false;
-      } else {
-        check.originalScreenshot = originalShotPath;
-        try {
-          const [origBuf, cloneBuf] = await Promise.all([fs.readFile(originalShotPath), fs.readFile(cloneShotPath)]);
-          const orig = PNG.sync.read(origBuf);
-          const clone = PNG.sync.read(cloneBuf);
-          check.originalDimensions = { width: orig.width, height: orig.height };
-          check.cloneDimensions = { width: clone.width, height: clone.height };
-          check.dimensionsMatch = orig.width === clone.width && orig.height === clone.height;
-
-          if (check.dimensionsMatch) {
-            const diff = new PNG({ width: orig.width, height: orig.height });
-            const different = pixelmatch(orig.data, clone.data, diff.data, orig.width, orig.height, {
-              threshold: this.options.pixelmatchThreshold,
-            });
-            const total = orig.width * orig.height;
-            check.pixelsDifferent = different;
-            check.totalPixels = total;
-            check.visualDiffRatio = Number((different / total).toFixed(4));
-            const diffPath = path.join(this.options.verificationDir, `diff-${slug}.png`);
-            await fs.writeFile(diffPath, PNG.sync.write(diff));
-            check.diffImage = diffPath;
-            check.passed =
-              check.visualDiffRatio <= this.options.maxVisualDiff &&
-              check.consoleErrors.length === 0 &&
-              check.failedRequests.length === 0 &&
-              check.titleMatch;
+    for (const baseline of baselines) {
+      const vpName = viewportLabel(baseline.width, baseline.height);
+      const vpResult: ViewportCheckResult = {
+        name: vpName,
+        width: baseline.width,
+        height: baseline.height,
+        passed: false,
+        visualDiffRatio: 1,
+        consoleErrors: [],
+        failedRequests: [],
+        externalRequests: [],
+        externalConsoleErrors: [],
+      };
+      const serverOrigin = new URL(this.server.url).origin;
+      const localPage: Page = await this.context.newPage();
+      try {
+        await localPage.setViewportSize({ width: baseline.width, height: baseline.height });
+        localPage.on("console", (msg) => {
+          if (msg.type() !== "error") return;
+          const loc = msg.location()?.url || "";
+          const isLocal = loc === "" || loc.startsWith(this.server.url) || loc.startsWith("/");
+          if (!isLocal && /^https?:/i.test(loc)) {
+            vpResult.externalConsoleErrors!.push(`${loc}: ${msg.text().slice(0, 200)}`);
           } else {
-            check.visualDiffRatio = 1;
-            check.error = `dimension mismatch: original ${orig.width}x${orig.height} vs clone ${clone.width}x${clone.height}`;
-            check.passed = false;
+            vpResult.consoleErrors.push(msg.text().slice(0, 300));
           }
-        } catch (diffError) {
-          check.visualDiffRatio = 1;
-          check.error = `diff failed: ${String(diffError)}`;
-          check.passed = false;
+        });
+        localPage.on("pageerror", (err) => vpResult.consoleErrors.push(`pageerror: ${String(err).slice(0, 300)}`));
+        localPage.on("requestfailed", (req) => {
+          let local = false;
+          try {
+            local = new URL(req.url()).origin === serverOrigin;
+          } catch {
+            local = false;
+          }
+          const line = `${req.method()} ${req.url()} (${req.failure()?.errorText || "failed"})`;
+          if (local) vpResult.failedRequests.push(line);
+          else if (/^https?:/i.test(req.url())) vpResult.externalRequests!.push(line);
+        });
+        localPage.on("response", (res) => {
+          if (res.status() < 400) return;
+          let local = false;
+          try {
+            local = new URL(res.url()).origin === serverOrigin;
+          } catch {
+            local = false;
+          }
+          const line = `${res.status()} ${res.url()}`;
+          if (local) vpResult.failedRequests.push(line);
+          else if (/^https?:/i.test(res.url())) vpResult.externalRequests!.push(line);
+        });
+
+        const response = await localPage.goto(this.server.url + ensureLeadingSlash(routeEntry.path), {
+          waitUntil: "networkidle",
+          timeout: 30000,
+        });
+        check.httpStatus = response?.status();
+
+        // Wait for webfonts, lazy images, and layout to settle before the snapshot.
+        await localPage.waitForTimeout(200);
+        await localPage
+          .evaluate(async () => {
+            try {
+              const fonts = (document as any).fonts;
+              if (fonts?.ready) await fonts.ready;
+            } catch {
+              // fonts API unavailable
+            }
+            const images = Array.from(document.images || []);
+            await Promise.all(
+              images.map((img) =>
+                img.complete
+                  ? Promise.resolve()
+                  : new Promise<void>((resolve) => {
+                      const done = () => resolve();
+                      img.addEventListener("load", done, { once: true });
+                      img.addEventListener("error", done, { once: true });
+                      setTimeout(done, 3000);
+                    })
+              )
+            );
+          })
+          .catch(() => {});
+        await localPage.waitForTimeout(150);
+
+        const cloneTitle = await localPage.title();
+        if (check.cloneTitle === undefined) check.cloneTitle = cloneTitle;
+        const titleOk = (page.title || "").trim() === (cloneTitle || "").trim();
+
+        const cloneShotPath = path.join(this.options.verificationDir, `clone-${slug}-${baseline.width}x${baseline.height}.png`);
+        await localPage.screenshot({ path: cloneShotPath, fullPage: this.options.captureFullPage, type: "png" });
+        vpResult.cloneScreenshot = cloneShotPath;
+
+        if (!baseline.path) {
+          vpResult.error = "no original screenshot for baseline comparison";
+          vpResult.passed = false;
+        } else {
+          try {
+            const [origBuf, cloneBuf] = await Promise.all([fs.readFile(baseline.path), fs.readFile(cloneShotPath)]);
+            const orig = PNG.sync.read(origBuf);
+            const clone = PNG.sync.read(cloneBuf);
+            vpResult.originalDimensions = { width: orig.width, height: orig.height };
+            vpResult.cloneDimensions = { width: clone.width, height: clone.height };
+            vpResult.dimensionsMatch = orig.width === clone.width && orig.height === clone.height;
+
+            if (vpResult.dimensionsMatch) {
+              const diff = new PNG({ width: orig.width, height: orig.height });
+              const different = pixelmatch(orig.data, clone.data, diff.data, orig.width, orig.height, {
+                threshold: this.options.pixelmatchThreshold,
+              });
+              const total = orig.width * orig.height;
+              vpResult.pixelsDifferent = different;
+              vpResult.totalPixels = total;
+              vpResult.visualDiffRatio = Number((different / total).toFixed(4));
+              const diffPath = path.join(this.options.verificationDir, `diff-${slug}-${baseline.width}x${baseline.height}.png`);
+              await fs.writeFile(diffPath, PNG.sync.write(diff));
+              vpResult.diffImage = diffPath;
+              vpResult.passed =
+                vpResult.visualDiffRatio <= this.options.maxVisualDiff &&
+                vpResult.consoleErrors.length === 0 &&
+                vpResult.failedRequests.length === 0 &&
+                titleOk;
+            } else {
+              vpResult.visualDiffRatio = 1;
+              vpResult.error = `dimension mismatch: original ${orig.width}x${orig.height} vs clone ${clone.width}x${clone.height}`;
+              vpResult.passed = false;
+            }
+          } catch (diffError) {
+            vpResult.visualDiffRatio = 1;
+            vpResult.error = `diff failed: ${String(diffError)}`;
+            vpResult.passed = false;
+          }
         }
+      } catch (err) {
+        vpResult.error = String(err);
+        vpResult.passed = false;
+      } finally {
+        await localPage.close().catch(() => {});
       }
-    } catch (err) {
-      check.error = String(err);
-      check.passed = false;
-    } finally {
-      await localPage.close().catch(() => {});
+      check.viewports!.push(vpResult);
     }
+
+    // Aggregate route-level fields from the worst viewport for quick console summary.
+    const vps = check.viewports!;
+    const worst = vps.reduce((a, b) => (b.visualDiffRatio >= a.visualDiffRatio ? b : a), vps[0]);
+    check.visualDiffRatio = worst.visualDiffRatio;
+    check.pixelsDifferent = worst.pixelsDifferent;
+    check.totalPixels = worst.totalPixels;
+    check.dimensionsMatch = vps.every((v) => v.dimensionsMatch !== false);
+    check.originalDimensions = worst.originalDimensions;
+    check.cloneDimensions = worst.cloneDimensions;
+    check.cloneScreenshot = worst.cloneScreenshot;
+    check.diffImage = worst.diffImage;
+    check.originalScreenshot = baselines[0]?.path;
+    const uniq = (arr: string[]) => Array.from(new Set(arr));
+    check.consoleErrors = uniq(vps.flatMap((v) => v.consoleErrors));
+    check.failedRequests = uniq(vps.flatMap((v) => v.failedRequests));
+    check.externalRequests = uniq(vps.flatMap((v) => v.externalRequests || []));
+    check.externalConsoleErrors = uniq(vps.flatMap((v) => v.externalConsoleErrors || []));
+    check.titleMatch = (page.title || "").trim() === (check.cloneTitle || "").trim();
+    const failedVp = vps.find((v) => v.error);
+    check.error = failedVp ? failedVp.error : undefined;
+    check.passed = vps.length > 0 && vps.every((v) => v.passed);
     return check;
   }
-}
-
-function ensureLeadingSlash(p: string): string {
-  if (/^https?:\/\//i.test(p)) return new URL(p).pathname;
-  return p.startsWith("/") ? p : "/" + p;
 }
 
 interface RepairOutcome {
@@ -319,7 +403,8 @@ async function repairFailedPages(
       continue;
     }
     let htmlChanged = false;
-    if (!check.titleMatch && page.title) {
+    const titleIsWrong = (page.title || "").trim() !== (check.cloneTitle || "").trim();
+    if (titleIsWrong && page.title) {
       const escaped = escapeTitle(page.title);
       if (/<title[\s>][\s\S]*?<\/title>/i.test(html)) {
         const next = html.replace(/<title[\s>][\s\S]*?<\/title>/i, () => `<title>${escaped}</title>`);
@@ -329,8 +414,7 @@ async function repairFailedPages(
           actions.push(`title repaired -> "${page.title.slice(0, 60)}"`);
         }
       } else if (/<\/head>/i.test(html)) {
-        const next = html.replace(/<\/head>/i, () => `<title>${escaped}</title></head>`);
-        html = next;
+        html = html.replace(/<\/head>/i, () => `<title>${escaped}</title></head>`);
         htmlChanged = true;
         actions.push(`title inserted -> "${page.title.slice(0, 60)}"`);
       }
@@ -365,7 +449,9 @@ async function repairFailedPages(
       if (!insideRoot(options.snapshotDir, localFs)) continue;
       if (fsSync.existsSync(localFs)) continue;
 
-      const mapped = reverseAssets.get(localPath) || reverseAssets.get(localPath.replace(/__q[0-9a-f]{6}/i, "").replace(/__[0-9a-f]{6}(?=\.)/i, ""));
+      const mapped =
+        reverseAssets.get(localPath) ||
+        reverseAssets.get(localPath.replace(/__q[0-9a-f]{6}/i, "").replace(/__[0-9a-f]{6}(?=\.)/i, ""));
       if (mapped) originalUrl = mapped;
       if (!originalUrl) originalUrl = originalFromLocal(localPath, page.url);
       if (!originalUrl) continue;
@@ -458,7 +544,6 @@ export async function verifyMirror(options: MirrorVerifierOptions): Promise<Mirr
     await context.addInitScript("globalThis.__name = globalThis.__name || function (fn) { return fn; };");
     const checker = new MirrorChecker(options, server, context);
 
-    const checkedRoutes: Array<{ page: RawPage; routeEntry: RouteEntry }> = [];
     for (const page of rawPages) {
       const pageUrl = new URL(page.url);
       const routePath = pageUrl.pathname + pageUrl.search;
@@ -477,11 +562,17 @@ export async function verifyMirror(options: MirrorVerifierOptions): Promise<Mirr
         });
         continue;
       }
-      checkedRoutes.push({ page, routeEntry });
       const check = await checker.check(page, routeEntry);
       report.checks.push(check);
       logger.info(
-        { route: routePath, passed: check.passed, diff: check.visualDiffRatio, consoleErrors: check.consoleErrors.length, failedRequests: check.failedRequests.length },
+        {
+          route: routePath,
+          passed: check.passed,
+          diff: check.visualDiffRatio,
+          viewports: (check.viewports || []).map((v) => `${v.name}:${v.passed ? "ok" : "fail"}@${v.visualDiffRatio}`).join(","),
+          consoleErrors: check.consoleErrors.length,
+          failedRequests: check.failedRequests.length,
+        },
         "Route checked"
       );
     }
@@ -515,7 +606,10 @@ export async function verifyMirror(options: MirrorVerifierOptions): Promise<Mirr
         totalActions += actions.length;
         const idx = report.checks.findIndex((c) => c.url === old.url);
         if (idx >= 0) report.checks[idx] = fresh;
-        logger.info({ route: old.route, passed: fresh.passed, diff: fresh.visualDiffRatio, repaired: fresh.repaired }, "Route re-checked after repair");
+        logger.info(
+          { route: old.route, passed: fresh.passed, diff: fresh.visualDiffRatio, repaired: fresh.repaired },
+          "Route re-checked after repair"
+        );
       }
       report.repairActionsTotal += totalActions;
       recompute();
