@@ -479,6 +479,8 @@ export const NetworkResponseSchema = z.object({
   body: z.unknown().optional(),
   method: z.string().optional(),
   resourceType: z.string().optional(),
+  /** sha256(body).slice(0,16) for non-GET XHR/fetch requests; used to pick the matching mock. */
+  requestBodyHash: z.string().optional(),
   timing: z
     .object({
       requestStart: z.number().optional(),

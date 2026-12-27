@@ -25,8 +25,14 @@ http
       let body = "";
       req.on("data", (chunk) => (body += chunk));
       req.on("end", () => {
+        let ok = false;
+        try {
+          ok = JSON.parse(body).name === "fixture";
+        } catch {
+          ok = false;
+        }
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, received: body }));
+        res.end(JSON.stringify({ ok, received: body }));
       });
       return;
     }

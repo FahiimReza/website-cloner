@@ -21,16 +21,21 @@
     <div id="out" class="card">loading…</div>
   </main>
   <script>
-    Promise.all([
-      fetch("/api/greeting").then(function (r) { return r.json(); }),
-      fetch("/api/submit", {
+    function post(body) {
+      return fetch("/api/submit", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "fixture" })
-      }).then(function (r) { return r.json(); })
-    ]).then(function (pair) {
-      var g = pair[0], s = pair[1];
-      document.getElementById("out").textContent = g.message + " / " + s.ok + " / " + s.received;
+        body: JSON.stringify(body)
+      }).then(function (r) { return r.json(); });
+    }
+    Promise.all([
+      fetch("/api/greeting").then(function (r) { return r.json(); }),
+      post({ name: "fixture" }),
+      post({ name: "other" })
+    ]).then(function (triple) {
+      var g = triple[0], s1 = triple[1], s2 = triple[2];
+      document.getElementById("out").textContent =
+        g.message + " / " + s1.ok + " / " + s2.ok + " / " + s1.received + " / " + s2.received;
     }).catch(function (e) {
       document.getElementById("out").textContent = "error: " + e;
     });

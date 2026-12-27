@@ -76,7 +76,8 @@ async function main() {
     .option("--no-install", "Skip npm install", false)
     .option("--no-build", "Skip npm run build", false)
     .option("--viewport <list>", "Comma-separated viewport names to verify (desktop,mobile,tablet or WxH)")
-    .action(async (cloneId: string, options: { port?: number; noInstall?: boolean; noBuild?: boolean; viewport?: string }) => {
+    .option("--fail-fast", "Stop after the first failing route and skip repairs", false)
+    .action(async (cloneId: string, options: { port?: number; noInstall?: boolean; noBuild?: boolean; viewport?: string; failFast?: boolean }) => {
       await runTestCommand(cloneId, options);
     });
 
@@ -84,7 +85,8 @@ async function main() {
     .command("verify <clone-id>")
     .description("Verify a mirrored clone against the original screenshots")
     .option("--viewport <list>", "Comma-separated viewport names to verify (desktop,mobile,tablet or WxH)")
-    .action(async (cloneId: string, options: { viewport?: string }) => {
+    .option("--fail-fast", "Stop after the first failing route and skip repairs", false)
+    .action(async (cloneId: string, options: { viewport?: string; failFast?: boolean }) => {
       await runVerifyCommand(cloneId, options);
     });
 
@@ -276,7 +278,7 @@ async function runCloner(seedUrl: string, cliOptions: CliOptions): Promise<void>
   }
 }
 
-async function runTestCommand(cloneId: string, options: { port?: number; noInstall?: boolean; noBuild?: boolean; viewport?: string }): Promise<void> {
+async function runTestCommand(cloneId: string, options: { port?: number; noInstall?: boolean; noBuild?: boolean; viewport?: string; failFast?: boolean }): Promise<void> {
   const workspaceManager = createWorkspaceManager();
   const workspacePaths = await workspaceManager.loadWorkspace(cloneId);
 
@@ -293,7 +295,7 @@ async function runTestCommand(cloneId: string, options: { port?: number; noInsta
     .then(() => true)
     .catch(() => false);
   if (mirrorRoutes) {
-    await runVerifyCommand(cloneId, { viewport: options.viewport });
+    await runVerifyCommand(cloneId, { viewport: options.viewport, failFast: options.failFast });
     if (process.exitCode === 1) process.exit(1);
     return;
   }
@@ -465,7 +467,7 @@ async function runMirrorPhase(config: FullConfig, workspacePaths: CloneWorkspace
 async function runMirrorVerify(
   config: FullConfig,
   workspacePaths: CloneWorkspacePaths,
-  viewportFilter?: string[]
+  opts: { viewportFilter?: string[]; failFast?: boolean } = {}
 ): Promise<MirrorVerificationReport> {
   return verifyMirror({
     cloneRoot: workspacePaths.root,
@@ -477,7 +479,8 @@ async function runMirrorVerify(
     captureFullPage: config.verifier.captureFullPage,
     viewport: { width: config.crawler.viewport.width, height: config.crawler.viewport.height },
     maxRepairAttempts: config.verifier.maxMirrorRepairAttempts,
-    viewportFilter,
+    viewportFilter: opts.viewportFilter,
+    failFast: opts.failFast,
   });
 }
 
@@ -508,11 +511,11 @@ function printMirrorReport(report: MirrorVerificationReport): void {
     ? `  repairs ${report.repairIterations} round(s), ${report.repairActionsTotal} action(s)`
     : "";
   console.log(
-    `${report.passed ? "PASSED" : "FAILED"}  ${report.routesPassed}/${report.routesChecked} routes${report.viewportFilter ? `  viewports=${report.viewportFilter.join(",")}` : ""}${repairSummary}  ${(report.durationMs / 1000).toFixed(1)}s`
+    `${report.passed ? "PASSED" : "FAILED"}  ${report.routesPassed}/${report.routesChecked} routes${report.viewportFilter ? `  viewports=${report.viewportFilter.join(",")}` : ""}${report.failFast ? "  fail-fast" : ""}${repairSummary}  ${(report.durationMs / 1000).toFixed(1)}s`
   );
 }
 
-async function runVerifyCommand(cloneId: string, options: { viewport?: string } = {}): Promise<void> {
+async function runVerifyCommand(cloneId: string, options: { viewport?: string; failFast?: boolean } = {}): Promise<void> {
   const wm = createWorkspaceManager();
   const workspacePaths = await wm.loadWorkspace(cloneId);
   if (!workspacePaths) {
@@ -523,7 +526,7 @@ async function runVerifyCommand(cloneId: string, options: { viewport?: string } 
   const config = loadConfig({ seedUrl: manifest.seedUrl });
   const viewportFilter = parseViewportFilter(options.viewport);
   await wm.updateStatus(workspacePaths.manifest, "testing");
-  const report = await runMirrorVerify(config, workspacePaths, viewportFilter);
+  const report = await runMirrorVerify(config, workspacePaths, { viewportFilter, failFast: options.failFast });
   await wm.updateManifest(workspacePaths.manifest, {
     artifactPaths: { ...manifest.artifactPaths, verification: workspacePaths.verification },
   });

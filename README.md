@@ -135,7 +135,20 @@ checked):
 npm run cloner -- verify <clone-id> --viewport mobile
 npm run cloner -- verify <clone-id> --viewport desktop,tablet
 npm run cloner -- test <clone-id> --viewport 390x844
+
+# Stop at the first failing route and skip the repair loop
+npm run cloner -- verify <clone-id> --fail-fast
+npm run cloner -- test <clone-id> --fail-fast
 ```
+
+**Body-hash API matching:** non-GET XHR/fetch captures record `sha256(requestBody).slice(0,16)`.
+`api-routes.json` stores exact `METHOD path#hash` entries plus the first-seen
+`METHOD path` fallback, and the static server reads the incoming body to pick the
+matching reply (wrong body falls back to the first-seen mock for that route).
+
+**Contact sheet repair highlighting:** repaired routes get an amber card accent, a
+`REPAIRED` badge, the list of repair actions taken, and the diff panel outlined in
+amber with an `after repair` caption.
 
 ### Advanced Options
 

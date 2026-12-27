@@ -24,6 +24,8 @@ export interface MirrorVerifierOptions {
   viewportFilter?: string[];
   /** Write verification/contact-sheet.html alongside the report. Default true. */
   generateContactSheet?: boolean;
+  /** Stop after the first failing route and skip the repair loop. */
+  failFast?: boolean;
 }
 
 export interface ViewportCheckResult {
@@ -88,6 +90,7 @@ export interface MirrorVerificationReport {
   repairActionsTotal: number;
   maxVisualDiff: number;
   viewportFilter?: string[];
+  failFast?: boolean;
   contactSheet?: string;
   checks: MirrorRouteCheck[];
   durationMs: number;
@@ -524,6 +527,7 @@ export async function verifyMirror(options: MirrorVerifierOptions): Promise<Mirr
     repairActionsTotal: 0,
     maxVisualDiff: options.maxVisualDiff,
     viewportFilter: options.viewportFilter?.length ? options.viewportFilter : undefined,
+    failFast: options.failFast || undefined,
     checks: [],
     durationMs: 0,
   };
@@ -581,6 +585,7 @@ export async function verifyMirror(options: MirrorVerifierOptions): Promise<Mirr
           failedRequests: [],
           error: "route missing from snapshot routes.json",
         });
+        if (options.failFast) break;
         continue;
       }
       const check = await checker.check(page, routeEntry);
@@ -596,6 +601,10 @@ export async function verifyMirror(options: MirrorVerifierOptions): Promise<Mirr
         },
         "Route checked"
       );
+      if (options.failFast && !check.passed) {
+        logger.info({ route: routePath }, "Fail-fast: stopping after first failing route");
+        break;
+      }
     }
 
     const recompute = () => {
@@ -606,7 +615,7 @@ export async function verifyMirror(options: MirrorVerifierOptions): Promise<Mirr
     };
     recompute();
 
-    for (let attempt = 0; attempt < maxRepairAttempts && report.routesFailed > 0; attempt++) {
+    for (let attempt = 0; !options.failFast && attempt < maxRepairAttempts && report.routesFailed > 0; attempt++) {
       const failed = report.checks.filter((c) => !c.passed && pagesByUrl.has(c.url) && !!routes[c.route]);
       if (failed.length === 0) break;
       const outcome = await repairFailedPages(failed, pagesByUrl, routes, options, reverseAssets);
@@ -700,16 +709,23 @@ async function writeContactSheet(report: MirrorVerificationReport, verificationD
       const badge = v.passed ? "pass" : "fail";
       const img = (src: string | null, alt: string) =>
         src ? `<img loading="lazy" src="${escapeHtml(src)}" alt="${escapeHtml(alt)}">` : `<div class="missing">${escapeHtml(alt)} unavailable</div>`;
-      cards.push(`<section class="card ${badge}">
+      const repaired = !!c.repaired;
+      const repairActions = c.repairActions || [];
+      const repairedBadge = repaired ? ` <span class="badge repaired">REPAIRED</span>` : "";
+      const repairsList = repaired && repairActions.length
+        ? `<ul class="repairs">${repairActions.map((a) => `<li>${escapeHtml(a)}</li>`).join("")}</ul>`
+        : "";
+      cards.push(`<section class="card ${badge}${repaired ? " repaired" : ""}">
   <header>
-    <div><span class="badge ${badge}">${v.passed ? "PASS" : "FAIL"}</span> <strong>${escapeHtml(c.route)}</strong> <span class="vp">${escapeHtml(v.name)} ${v.width}x${v.height}</span></div>
-    <div class="meta">diff <b>${pct}%</b> · console ${v.consoleErrors.length} · netfail ${v.failedRequests.length}${c.repaired ? " · repaired" : ""}</div>
+    <div><span class="badge ${badge}">${v.passed ? "PASS" : "FAIL"}</span>${repairedBadge} <strong>${escapeHtml(c.route)}</strong> <span class="vp">${escapeHtml(v.name)} ${v.width}x${v.height}</span></div>
+    <div class="meta">diff <b>${pct}%</b> · console ${v.consoleErrors.length} · netfail ${v.failedRequests.length}${repaired ? ` · repaired (${repairActions.length})` : ""}</div>
   </header>
   ${v.error ? `<div class="error">${escapeHtml(v.error)}</div>` : ""}
+  ${repairsList}
   <div class="shots">
     <figure>${img(orig, "original")}<figcaption>original</figcaption></figure>
     <figure>${img(clone, "clone")}<figcaption>clone</figcaption></figure>
-    <figure>${img(diff, "diff")}<figcaption>diff</figcaption></figure>
+    <figure class="difffig${repaired ? " repaired" : ""}">${img(diff, "diff")}<figcaption>diff${repaired ? " · after repair" : ""}</figcaption></figure>
   </div>
 </section>`);
     }
@@ -729,9 +745,15 @@ async function writeContactSheet(report: MirrorVerificationReport, verificationD
   .summary b.ok { color: #55d68b; } .summary b.bad { color: #ff6b6b; }
   .card { background: #181b21; border: 1px solid #2a2f39; border-left: 4px solid #55d68b; border-radius: 8px; padding: 14px; margin-bottom: 16px; }
   .card.fail { border-left-color: #ff6b6b; }
+  .card.repaired { border-left-color: #f5b942; background: linear-gradient(90deg, rgba(245,185,66,.06), transparent 220px) #181b21; }
+  .card.repaired.fail { border-left-color: #ff6b6b; }
   .card header { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; flex-wrap: wrap; margin-bottom: 10px; }
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: .04em; }
   .badge.pass { background: #173d28; color: #55d68b; } .badge.fail { background: #45191c; color: #ff6b6b; }
+  .badge.repaired { background: #4a3512; color: #f5b942; }
+  .repairs { margin: 0 0 10px; padding: 8px 12px 8px 28px; background: #221c10; border: 1px solid #4a3512; border-radius: 6px; color: #f5cf7a; font-size: 12px; }
+  .repairs li { margin: 2px 0; }
+  figure.repaired img { border-color: #f5b942; box-shadow: 0 0 0 1px #f5b942; }
   .vp { color: #9aa3b2; font-size: 13px; margin-left: 6px; }
   .meta { color: #9aa3b2; font-size: 13px; } .meta b { color: #e6e8ec; }
   .error { margin: 0 0 10px; padding: 8px 10px; background: #2b1719; color: #ffb3b3; border-radius: 6px; font-size: 13px; white-space: pre-wrap; }
@@ -743,7 +765,7 @@ async function writeContactSheet(report: MirrorVerificationReport, verificationD
 </head>
 <body>
 <h1>Mirror verification — ${escapeHtml(report.cloneId)}</h1>
-<div class="summary">${report.passed ? `<b class="ok">PASSED</b>` : `<b class="bad">FAILED</b>`} · routes ${report.routesPassed}/${report.routesChecked} · viewports ${passedVp}/${totalVp} · verified ${escapeHtml(report.verifiedAt)} · ${(report.durationMs / 1000).toFixed(1)}s${report.viewportFilter ? ` · filter ${escapeHtml(report.viewportFilter.join(","))}` : ""}</div>
+<div class="summary">${report.passed ? `<b class="ok">PASSED</b>` : `<b class="bad">FAILED</b>`} · routes ${report.routesPassed}/${report.routesChecked} · viewports ${passedVp}/${totalVp} · verified ${escapeHtml(report.verifiedAt)} · ${(report.durationMs / 1000).toFixed(1)}s${report.viewportFilter ? ` · filter ${escapeHtml(report.viewportFilter.join(","))}` : ""}${report.failFast ? " · fail-fast" : ""}</div>
 ${cards.join("\n")}
 </body>
 </html>

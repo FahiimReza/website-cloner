@@ -558,11 +558,17 @@ export class MirrorBuilder {
         if (u.origin !== seedOrigin) continue;
         const method = (resp.method || "GET").toUpperCase();
         const exactKey = `${method} ${u.pathname}${u.search}`;
-        if (apiSeen.has(exactKey)) continue;
-        apiSeen.add(exactKey);
-        const apiFile = `api/${hashShort(`${exactKey}`, 16)}.json`;
+        const bodyHash = resp.requestBodyHash || "";
+        // Same verb + URL can return different payloads per request body; hash-keyed
+        // entries are exact, the plain key stays as the first-seen fallback.
+        const hashKey = bodyHash ? `${exactKey}#${bodyHash}` : "";
+        const seenKey = hashKey || exactKey;
+        if (apiSeen.has(seenKey)) continue;
+        apiSeen.add(seenKey);
+        const apiFile = `api/${hashShort(`${seenKey}`, 16)}.json`;
         await fs.writeFile(path.join(snapshotDir, apiFile), resp.body, "utf-8");
-        apiRoutes[exactKey] = apiFile;
+        if (hashKey) apiRoutes[hashKey] = apiFile;
+        if (!(exactKey in apiRoutes)) apiRoutes[exactKey] = apiFile;
         const bareKey = `${method} ${u.pathname}`;
         if (!(bareKey in apiRoutes)) apiRoutes[bareKey] = apiFile;
       }

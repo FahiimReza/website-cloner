@@ -1,4 +1,5 @@
 import { Page } from "playwright";
+import * as crypto from "crypto";
 import pino from "pino";
 import { CapturedElement, Viewport } from "../types/site-spec.js";
 
@@ -90,6 +91,7 @@ export interface NetworkResponse {
   body?: unknown;
   method?: string;
   resourceType?: string;
+  requestBodyHash?: string;
   timing?: { requestStart?: number; responseStart?: number; responseEnd?: number };
   fromCache: boolean;
   timestamp: string;
@@ -247,6 +249,17 @@ export class PageHarvester {
       ) {
         const ct = (response.headers()["content-type"] || "").toLowerCase();
         if (ct.includes("json") || ct.includes("text/plain") || ct.includes("javascript")) {
+          let requestBodyHash: string | undefined;
+          if (request.method() !== "GET" && request.method() !== "HEAD") {
+            try {
+              const postData = request.postData();
+              if (postData) {
+                requestBodyHash = crypto.createHash("sha256").update(postData).digest("hex").slice(0, 16);
+              }
+            } catch {
+              // body unavailable for hashing
+            }
+          }
           const entry: NetworkResponse = {
             url: response.url(),
             status: response.status(),
@@ -254,6 +267,7 @@ export class PageHarvester {
             contentType: response.headers()["content-type"],
             method: request.method(),
             resourceType,
+            requestBodyHash,
             fromCache: false,
             timestamp: new Date().toISOString(),
           };

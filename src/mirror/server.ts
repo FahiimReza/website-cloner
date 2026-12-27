@@ -3,6 +3,7 @@ import * as fs from "fs/promises";
 import * as fsSync from "fs";
 import * as path from "path";
 import * as net from "net";
+import * as crypto from "crypto";
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -73,6 +74,22 @@ function safeJoin(root: string, relative: string): string | null {
   const rootResolved = path.resolve(root);
   if (full !== rootResolved && !full.startsWith(rootResolved + path.sep)) return null;
   return full;
+}
+
+/** Read a request body up to `limit` bytes; oversized bodies resolve to an empty buffer. */
+function readRequestBody(req: http.IncomingMessage, limit = 2 * 1024 * 1024): Promise<Buffer> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let tooBig = false;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size <= limit) chunks.push(chunk);
+      else tooBig = true;
+    });
+    req.on("end", () => resolve(tooBig ? Buffer.alloc(0) : Buffer.concat(chunks)));
+    req.on("error", () => resolve(Buffer.alloc(0)));
+  });
 }
 
 export async function startStaticServer(options: StaticServerOptions): Promise<StaticServerHandle> {
@@ -154,26 +171,33 @@ export async function startStaticServer(options: StaticServerOptions): Promise<S
       const method = (req.method || "GET").toUpperCase();
       const urlObj = new URL(req.url || "/", `http://${host}:${port}`);
       let pathname = decodeURIComponent(urlObj.pathname);
+      const isReadMethod = method === "GET" || method === "HEAD";
 
-      // Captured XHR/fetch responses: exact method+path+query first, then method+path,
-      // then legacy GET-style keys from snapshots built before method-keyed routes.
-      const apiFile =
-        apiRoutes[`${method} ${pathname}${urlObj.search}`] ||
-        apiRoutes[`${method} ${pathname}`] ||
-        (method === "GET" || method === "HEAD"
-          ? apiRoutes[pathname + urlObj.search] || apiRoutes[pathname]
-          : undefined);
+      // Non-GET bodies are read up front: the body hash picks the exact mock, with the
+      // first-seen method+URL entry as the fallback. Reading also keeps keep-alive clean.
+      let bodyHash = "";
+      if (!isReadMethod) {
+        const body = await readRequestBody(req);
+        if (body.length > 0) bodyHash = crypto.createHash("sha256").update(body).digest("hex").slice(0, 16);
+      }
+
+      // Captured XHR/fetch responses: method+path+query+body hash, then method+path+query,
+      // then bare path (with/without hash), then legacy GET-style keys.
+      const exact = `${method} ${pathname}${urlObj.search}`;
+      const bare = `${method} ${pathname}`;
+      const apiFile = isReadMethod
+        ? apiRoutes[exact] || apiRoutes[bare] || apiRoutes[pathname + urlObj.search] || apiRoutes[pathname]
+        : (bodyHash ? apiRoutes[`${exact}#${bodyHash}`] || apiRoutes[`${bare}#${bodyHash}`] : undefined) ||
+          apiRoutes[exact] ||
+          apiRoutes[bare];
       if (apiFile) {
         const target = safeJoin(rootDir, apiFile);
         if (target && fsSync.existsSync(target)) {
-          // Drain the request body so keep-alive connections stay usable for form posts.
-          req.resume();
           await sendFile(res, target, method, { "x-mirror-api": "static" });
           return;
         }
       }
-      if (method !== "GET" && method !== "HEAD") {
-        req.resume();
+      if (!isReadMethod) {
         res.writeHead(405, { "content-type": "text/plain" });
         res.end("method not allowed");
         return;
