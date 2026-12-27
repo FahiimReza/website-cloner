@@ -241,7 +241,6 @@ export class PageHarvester {
         });
       } else if (
         (resourceType === "xhr" || resourceType === "fetch") &&
-        request.method() === "GET" &&
         response.status() >= 200 &&
         response.status() < 300 &&
         this.networkResponses.length + this.pendingBodies.length < 60
@@ -283,6 +282,8 @@ export class PageHarvester {
     if (!/^https?:/i.test(url) || this.assetMap.has(url)) return;
 
     const resourceType: string = request.resourceType();
+    // XHR/fetch traffic is captured as API responses; the asset downloader only mirrors static files.
+    if (resourceType === "xhr" || resourceType === "fetch") return;
     let type: AssetInfo["type"] = "other";
     let isCritical = false;
 

@@ -16,6 +16,20 @@ const types = {
 http
   .createServer((req, res) => {
     let urlPath = decodeURIComponent(new URL(req.url, "http://x").pathname);
+    if (urlPath === "/api/greeting" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ message: "hello" }));
+      return;
+    }
+    if (urlPath === "/api/submit" && req.method === "POST") {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, received: body }));
+      });
+      return;
+    }
     if (urlPath === "/") urlPath = "/index.html";
     let file = path.join(root, urlPath);
     if (!fs.existsSync(file) && fs.existsSync(path.join(root, urlPath + ".html"))) {

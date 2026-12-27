@@ -108,10 +108,14 @@ the built-in server handles clean URLs (`/about` → `/about.html`), section pre
 `routes.json`). Verification boots the snapshot, pixel-compares every route against the
 original crawl screenshot, checks titles / console errors / failed local requests, and
 runs a bounded repair loop that restores missing assets and patches titles before
-re-checking failed routes. Captured same-origin GET XHR/fetch responses are written
-under `snapshot/api/` and served via `api-routes.json`, so client boot calls that
-expect JSON (countdowns, carousels, etc.) still resolve offline. The legacy synthesis
-pipeline remains available with `--engine macro`.
+re-checking failed routes. Captured same-origin XHR/fetch responses (any HTTP verb)
+are written under `snapshot/api/` and served via `api-routes.json`, keyed by
+`<METHOD> <path+query>` with a bare-path fallback, so client boot calls that expect
+JSON (countdowns, carousels) and form POSTs still resolve offline. Non-GET requests
+without a captured mock return 405. Verification also writes
+`verification/contact-sheet.html` — an offline gallery of original / clone / diff
+screenshots per route and viewport. The legacy synthesis pipeline remains available
+with `--engine macro`.
 
 ### Multi-viewport capture and verification
 
@@ -123,6 +127,15 @@ clone at every viewport the crawl captured, writing `clone-<slug>-<w>x<h>.png` a
 `desktop` uses the configured crawl viewport (`CRAWL_VIEWPORT_WIDTH/HEIGHT`, default
 `1440x900`); `mobile` is `390x844`. Process environment variables now override `.env`
 values in `src/config.ts`.
+
+Filter verification to specific viewports (repairs and reports only touch what was
+checked):
+
+```bash
+npm run cloner -- verify <clone-id> --viewport mobile
+npm run cloner -- verify <clone-id> --viewport desktop,tablet
+npm run cloner -- test <clone-id> --viewport 390x844
+```
 
 ### Advanced Options
 

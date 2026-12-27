@@ -20,6 +20,10 @@ export interface MirrorVerifierOptions {
   viewport: { width: number; height: number };
   /** Number of repair + re-verify passes after a failed route. 0 disables repair. */
   maxRepairAttempts?: number;
+  /** Optional viewport names to verify (desktop, mobile, tablet, or WxH). Empty = all captured. */
+  viewportFilter?: string[];
+  /** Write verification/contact-sheet.html alongside the report. Default true. */
+  generateContactSheet?: boolean;
 }
 
 export interface ViewportCheckResult {
@@ -37,6 +41,7 @@ export interface ViewportCheckResult {
   failedRequests: string[];
   externalRequests?: string[];
   externalConsoleErrors?: string[];
+  originalScreenshot?: string;
   cloneScreenshot?: string;
   diffImage?: string;
   error?: string;
@@ -82,6 +87,8 @@ export interface MirrorVerificationReport {
   repairIterations: number;
   repairActionsTotal: number;
   maxVisualDiff: number;
+  viewportFilter?: string[];
+  contactSheet?: string;
   checks: MirrorRouteCheck[];
   durationMs: number;
 }
@@ -184,7 +191,15 @@ class MirrorChecker {
     if (out.length === 0) {
       out.push({ path: undefined, width: this.options.viewport.width, height: this.options.viewport.height });
     }
-    return out;
+    const filter = (this.options.viewportFilter || []).map((f) => f.trim().toLowerCase()).filter(Boolean);
+    if (filter.length === 0) return out;
+    return out.filter((b) => {
+      const name = viewportLabel(b.width, b.height).toLowerCase();
+      const dims = `${b.width}x${b.height}`.toLowerCase();
+      if (filter.includes(name) || filter.includes(dims)) return true;
+      // "desktop" also matches a non-1440 crawl viewport.
+      return filter.includes("desktop") && b.width === this.options.viewport.width && b.height === this.options.viewport.height;
+    });
   }
 
   async check(page: RawPage, routeEntry: RouteEntry): Promise<MirrorRouteCheck> {
@@ -204,6 +219,10 @@ class MirrorChecker {
 
     const slug = routeEntry.path === "/" ? "root" : routeEntry.path.replace(/^\/+|\/+$/g, "").replace(/[^a-zA-Z0-9._-]+/g, "_");
     const baselines = this.baselinesFor(page);
+    if (baselines.length === 0) {
+      check.error = `no captured baseline matches viewport filter: ${(this.options.viewportFilter || []).join(",")}`;
+      return check;
+    }
 
     for (const baseline of baselines) {
       const vpName = viewportLabel(baseline.width, baseline.height);
@@ -217,6 +236,7 @@ class MirrorChecker {
         failedRequests: [],
         externalRequests: [],
         externalConsoleErrors: [],
+        originalScreenshot: baseline.path,
       };
       const serverOrigin = new URL(this.server.url).origin;
       const localPage: Page = await this.context.newPage();
@@ -503,6 +523,7 @@ export async function verifyMirror(options: MirrorVerifierOptions): Promise<Mirr
     repairIterations: 0,
     repairActionsTotal: 0,
     maxVisualDiff: options.maxVisualDiff,
+    viewportFilter: options.viewportFilter?.length ? options.viewportFilter : undefined,
     checks: [],
     durationMs: 0,
   };
@@ -620,6 +641,114 @@ export async function verifyMirror(options: MirrorVerifierOptions): Promise<Mirr
   }
 
   report.durationMs = Date.now() - start;
+  if (options.generateContactSheet !== false) {
+    try {
+      report.contactSheet = await writeContactSheet(report, options.verificationDir);
+    } catch (err) {
+      logger.warn({ error: String(err) }, "Contact sheet generation failed");
+    }
+  }
   await fs.writeFile(path.join(options.verificationDir, "verification-report.json"), JSON.stringify(report, null, 2), "utf-8");
   return report;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function relFrom(baseDir: string, filePath: string | undefined): string | null {
+  if (!filePath) return null;
+  try {
+    return path.relative(baseDir, filePath).split(path.sep).join("/");
+  } catch {
+    return null;
+  }
+}
+
+async function writeContactSheet(report: MirrorVerificationReport, verificationDir: string): Promise<string> {
+  const cards: string[] = [];
+  const totalVp = report.checks.reduce((n, c) => n + (c.viewports?.length || 0), 0);
+  const passedVp = report.checks.reduce((n, c) => n + (c.viewports || []).filter((v) => v.passed).length, 0);
+
+  for (const c of report.checks) {
+    const vps = c.viewports && c.viewports.length > 0
+      ? c.viewports
+      : [{
+          name: "default",
+          width: c.originalDimensions?.width || 0,
+          height: c.originalDimensions?.height || 0,
+          passed: c.passed,
+          visualDiffRatio: c.visualDiffRatio,
+          originalScreenshot: c.originalScreenshot,
+          cloneScreenshot: c.cloneScreenshot,
+          diffImage: c.diffImage,
+          consoleErrors: c.consoleErrors,
+          failedRequests: c.failedRequests,
+          error: c.error,
+        } as ViewportCheckResult];
+
+    for (const v of vps) {
+      const orig = relFrom(verificationDir, v.originalScreenshot);
+      const clone = relFrom(verificationDir, v.cloneScreenshot);
+      const diff = relFrom(verificationDir, v.diffImage);
+      const pct = (v.visualDiffRatio * 100).toFixed(2);
+      const badge = v.passed ? "pass" : "fail";
+      const img = (src: string | null, alt: string) =>
+        src ? `<img loading="lazy" src="${escapeHtml(src)}" alt="${escapeHtml(alt)}">` : `<div class="missing">${escapeHtml(alt)} unavailable</div>`;
+      cards.push(`<section class="card ${badge}">
+  <header>
+    <div><span class="badge ${badge}">${v.passed ? "PASS" : "FAIL"}</span> <strong>${escapeHtml(c.route)}</strong> <span class="vp">${escapeHtml(v.name)} ${v.width}x${v.height}</span></div>
+    <div class="meta">diff <b>${pct}%</b> · console ${v.consoleErrors.length} · netfail ${v.failedRequests.length}${c.repaired ? " · repaired" : ""}</div>
+  </header>
+  ${v.error ? `<div class="error">${escapeHtml(v.error)}</div>` : ""}
+  <div class="shots">
+    <figure>${img(orig, "original")}<figcaption>original</figcaption></figure>
+    <figure>${img(clone, "clone")}<figcaption>clone</figcaption></figure>
+    <figure>${img(diff, "diff")}<figcaption>diff</figcaption></figure>
+  </div>
+</section>`);
+    }
+  }
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mirror verification — ${escapeHtml(report.cloneId)}</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; background: #111317; color: #e6e8ec; font-family: ui-sans-serif, system-ui, "Segoe UI", sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  .summary { color: #9aa3b2; margin-bottom: 20px; font-size: 14px; }
+  .summary b.ok { color: #55d68b; } .summary b.bad { color: #ff6b6b; }
+  .card { background: #181b21; border: 1px solid #2a2f39; border-left: 4px solid #55d68b; border-radius: 8px; padding: 14px; margin-bottom: 16px; }
+  .card.fail { border-left-color: #ff6b6b; }
+  .card header { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; flex-wrap: wrap; margin-bottom: 10px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: .04em; }
+  .badge.pass { background: #173d28; color: #55d68b; } .badge.fail { background: #45191c; color: #ff6b6b; }
+  .vp { color: #9aa3b2; font-size: 13px; margin-left: 6px; }
+  .meta { color: #9aa3b2; font-size: 13px; } .meta b { color: #e6e8ec; }
+  .error { margin: 0 0 10px; padding: 8px 10px; background: #2b1719; color: #ffb3b3; border-radius: 6px; font-size: 13px; white-space: pre-wrap; }
+  .shots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  figure { margin: 0; } img { width: 100%; height: auto; display: block; border: 1px solid #2a2f39; border-radius: 4px; background: #0b0d10; }
+  figcaption { margin-top: 4px; font-size: 12px; color: #9aa3b2; }
+  .missing { padding: 28px 8px; text-align: center; color: #7c8594; border: 1px dashed #333a46; border-radius: 4px; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>Mirror verification — ${escapeHtml(report.cloneId)}</h1>
+<div class="summary">${report.passed ? `<b class="ok">PASSED</b>` : `<b class="bad">FAILED</b>`} · routes ${report.routesPassed}/${report.routesChecked} · viewports ${passedVp}/${totalVp} · verified ${escapeHtml(report.verifiedAt)} · ${(report.durationMs / 1000).toFixed(1)}s${report.viewportFilter ? ` · filter ${escapeHtml(report.viewportFilter.join(","))}` : ""}</div>
+${cards.join("\n")}
+</body>
+</html>
+`;
+  const outPath = path.join(verificationDir, "contact-sheet.html");
+  await fs.writeFile(outPath, html, "utf-8");
+  return outPath;
 }

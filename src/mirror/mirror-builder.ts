@@ -538,14 +538,14 @@ export class MirrorBuilder {
 
     await store.rewriteCssUrls();
 
-    // Persist captured same-origin GET XHR/fetch responses so dynamic-looking pages
-    // keep booting without a backend (e.g. /api/countdown/all -> static JSON).
+    // Persist captured same-origin XHR/fetch responses (any verb) so dynamic pages
+    // keep booting and form posts get a real reply without a backend.
+    // Keys are `<METHOD> <pathname><search>` plus a bare-path fallback per method.
     const apiRoutes: Record<string, string> = {};
     const apiSeen = new Set<string>();
     await fs.mkdir(path.join(snapshotDir, "api"), { recursive: true });
     for (const page of pageList) {
       for (const resp of page.networkResponses || []) {
-        if (resp.method && resp.method !== "GET") continue;
         if (resp.resourceType && resp.resourceType !== "xhr" && resp.resourceType !== "fetch") continue;
         if (resp.status < 200 || resp.status >= 300) continue;
         if (typeof resp.body !== "string" || resp.body.length === 0) continue;
@@ -556,13 +556,15 @@ export class MirrorBuilder {
           continue;
         }
         if (u.origin !== seedOrigin) continue;
-        const exactKey = u.pathname + u.search;
+        const method = (resp.method || "GET").toUpperCase();
+        const exactKey = `${method} ${u.pathname}${u.search}`;
         if (apiSeen.has(exactKey)) continue;
         apiSeen.add(exactKey);
-        const apiFile = `api/${hashShort(exactKey, 16)}.json`;
+        const apiFile = `api/${hashShort(`${exactKey}`, 16)}.json`;
         await fs.writeFile(path.join(snapshotDir, apiFile), resp.body, "utf-8");
         apiRoutes[exactKey] = apiFile;
-        if (!(u.pathname in apiRoutes)) apiRoutes[u.pathname] = apiFile;
+        const bareKey = `${method} ${u.pathname}`;
+        if (!(bareKey in apiRoutes)) apiRoutes[bareKey] = apiFile;
       }
     }
     if (Object.keys(apiRoutes).length > 0) {

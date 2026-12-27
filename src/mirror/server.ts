@@ -151,23 +151,32 @@ export async function startStaticServer(options: StaticServerOptions): Promise<S
 
   const server = http.createServer(async (req, res) => {
     try {
-      const method = req.method || "GET";
-      if (method !== "GET" && method !== "HEAD") {
-        res.writeHead(405, { "content-type": "text/plain" });
-        res.end("method not allowed");
-        return;
-      }
+      const method = (req.method || "GET").toUpperCase();
       const urlObj = new URL(req.url || "/", `http://${host}:${port}`);
       let pathname = decodeURIComponent(urlObj.pathname);
 
-      // Captured GET XHR/fetch responses: exact path+query first, then bare path.
-      const apiFile = apiRoutes[pathname + urlObj.search] || apiRoutes[pathname];
+      // Captured XHR/fetch responses: exact method+path+query first, then method+path,
+      // then legacy GET-style keys from snapshots built before method-keyed routes.
+      const apiFile =
+        apiRoutes[`${method} ${pathname}${urlObj.search}`] ||
+        apiRoutes[`${method} ${pathname}`] ||
+        (method === "GET" || method === "HEAD"
+          ? apiRoutes[pathname + urlObj.search] || apiRoutes[pathname]
+          : undefined);
       if (apiFile) {
         const target = safeJoin(rootDir, apiFile);
         if (target && fsSync.existsSync(target)) {
+          // Drain the request body so keep-alive connections stay usable for form posts.
+          req.resume();
           await sendFile(res, target, method, { "x-mirror-api": "static" });
           return;
         }
+      }
+      if (method !== "GET" && method !== "HEAD") {
+        req.resume();
+        res.writeHead(405, { "content-type": "text/plain" });
+        res.end("method not allowed");
+        return;
       }
 
       // Route table from the snapshot: exact, clean URL, .html, /index.html.

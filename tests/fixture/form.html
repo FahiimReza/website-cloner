@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Form Fixture</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <a href="/">Fixture Home</a>
+    <nav aria-label="Main">
+      <a href="/about.html">About</a>
+      <a href="/contact.html">Contact</a>
+      <a href="/app.html">App</a>
+      <a href="/form.html">Form</a>
+    </nav>
+  </header>
+  <main>
+    <h1>Form Fixture</h1>
+    <p class="lead">Exercises static mirroring of GET and POST XHR/fetch replies.</p>
+    <div id="out" class="card">loading…</div>
+  </main>
+  <script>
+    Promise.all([
+      fetch("/api/greeting").then(function (r) { return r.json(); }),
+      fetch("/api/submit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "fixture" })
+      }).then(function (r) { return r.json(); })
+    ]).then(function (pair) {
+      var g = pair[0], s = pair[1];
+      document.getElementById("out").textContent = g.message + " / " + s.ok + " / " + s.received;
+    }).catch(function (e) {
+      document.getElementById("out").textContent = "error: " + e;
+    });
+  </script>
+</body>
+</html>
