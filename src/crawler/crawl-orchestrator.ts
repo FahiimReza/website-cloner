@@ -23,6 +23,12 @@ export interface CrawlOrchestratorOptions {
   authCookies: Array<{ name: string; value: string; domain: string; path: string }>;
   config: CrawlerConfig;
   workspacePath: string;
+  /** When set, only discovered links matching at least one regex are queued. The seed/explicit URLs always crawl. */
+  includedPatterns?: string[];
+  /** Explicit URL list to crawl instead of (or in addition to) the seed; when set without the seed, links are only followed if followLinks is true. */
+  explicitUrls?: string[];
+  /** Follow links discovered on crawled pages. Default true. */
+  followLinks?: boolean;
   onProgress?: (progress: CrawlProgress) => void;
 }
 
@@ -56,10 +62,21 @@ export class CrawlOrchestrator {
   private job: CrawlJob;
   private cancelled = false;
   private startTime: number = 0;
+  private includeRegexes: RegExp[];
 
   constructor(options: CrawlOrchestratorOptions) {
     this.options = options;
     this.queue = new PQueue({ concurrency: options.config.maxConcurrency });
+    this.includeRegexes = (options.includedPatterns || [])
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .map((p) => {
+        try {
+          return new RegExp(p, "i");
+        } catch {
+          return new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+        }
+      });
 
     this.job = {
       id: options.jobId,
@@ -123,11 +140,18 @@ export class CrawlOrchestrator {
       ignoredPaths: ["/analytics", "/tracking", "/pixel", "/beacon"],
     });
 
-    const seedNormalized = this.urlNormalizer.normalize(this.options.seedUrl);
-    if (seedNormalized.isValid && !seedNormalized.isBlocked) {
-      this.discoveredUrls.set(seedNormalized.hash, seedNormalized);
-      this.queue.add(() => this.crawlPage(seedNormalized.normalized, 0));
-      this.job.pagesDiscovered = 1;
+    const hasExplicit = !!(this.options.explicitUrls && this.options.explicitUrls.length > 0);
+    const startUrls = hasExplicit ? this.options.explicitUrls! : [this.options.seedUrl];
+    for (const rawUrl of startUrls) {
+      if (this.crawledUrls.size + this.queue.size >= this.options.maxPages) break;
+      const normalized = this.urlNormalizer.normalize(rawUrl);
+      if (!normalized.isValid || normalized.isBlocked) continue;
+      // Include filters narrow link discovery and explicit URL lists; the seed itself always crawls.
+      if (hasExplicit && this.includeRegexes.length > 0 && !this.includeRegexes.some((re) => re.test(normalized.normalized))) continue;
+      if (this.discoveredUrls.has(normalized.hash)) continue;
+      this.discoveredUrls.set(normalized.hash, normalized);
+      this.job.pagesDiscovered++;
+      this.queue.add(() => this.crawlPage(normalized.normalized, 0));
     }
 
     this.job.status = "running";
@@ -208,10 +232,11 @@ export class CrawlOrchestrator {
   }
 
   private async extractAndQueueLinks(harvestResult: HarvestResult, depth: number): Promise<void> {
+    if (this.options.followLinks === false) return;
     const links = harvestResult.links || [];
 
     for (const link of links) {
-      if (this.crawledUrls.size >= this.options.maxPages) break;
+      if (this.crawledUrls.size + this.queue.size >= this.options.maxPages) break;
 
       const normalized = this.urlNormalizer!.normalize(link, harvestResult.url);
 
@@ -219,6 +244,7 @@ export class CrawlOrchestrator {
       if (normalized.isExternal) continue;
       if (normalized.isBlocked) continue;
       if (normalized.pathDepth > this.options.maxDepth) continue;
+      if (this.includeRegexes.length > 0 && !this.includeRegexes.some((re) => re.test(normalized.normalized))) continue;
       if (this.discoveredUrls.has(normalized.hash)) continue;
       if (this.crawledUrls.has(normalized.normalized)) continue;
 

@@ -77,6 +77,17 @@ VERIFY_MAX_VISUAL_DIFF=0.05
 
 ## Usage
 
+### Interactive console
+
+Run with no arguments (or `menu` / `wizard`) for a TTY menu — clone, run, verify, list, estimate, prune:
+
+```bash
+npm run cloner
+npm run cloner -- menu
+```
+
+The clone wizard matches your URL, probes the site (`robots.txt`, sitemaps, homepage links), prints a size estimate plus the candidate page list, then lets you pick: full site with a page cap, first N pages, a page range (`11-30`), or only paths matching a filter. It asks for depth, viewports and concurrency, shows a summary, then offers to run the clone locally when it finishes.
+
 ### Basic Clone
 
 ```bash
@@ -86,15 +97,35 @@ npm run cloner -- https://example.com --max-pages 20 --max-depth 3
 # Or using the built binary
 ./dist/cli.js https://example.com -p 20 -d 3
 
-# Serve the mirrored clone later
+# Probe a site without cloning — candidate count + ordered page list
+npm run cloner -- estimate https://example.com --preview 40
+
+# Whole-site clone (all discoverable pages, safety cap 2000; override with --max-pages)
+npm run cloner -- clone https://example.com --full
+npm run cloner -- clone https://example.com --full --max-pages 500
+
+# Slice the candidate list (from `estimate`): first N, range, or explicit ordinals
+npm run cloner -- clone https://example.com --pages first:25
+npm run cloner -- clone https://example.com --pages 11-30
+npm run cloner -- clone https://example.com --pages 1,3,5
+npm run cloner -- clone https://example.com --pages 2-3 --viewports desktop --concurrency 2
+
+# Only paths matching filters, or size the crawl from the estimate
+npm run cloner -- clone https://example.com --pages /about,/admission
+npm run cloner -- clone https://example.com --max-pages auto
+
+# Serve the mirrored clone later (id can be a unique prefix/substring)
+npm run cloner -- run <clone-id-or-prefix> --port 4500
 npm run cloner -- serve <clone-id> --port 4500
+npm run cloner -- run              # pick from a numbered list of runnable clones
 
 # Re-verify a clone (runs asset/title repair passes on failure)
-npm run cloner -- verify <clone-id>
+npm run cloner -- verify <clone-id> --viewport mobile --fail-fast
 npm run cloner -- test <clone-id>
 
-# List or prune workspaces
+# List (JSON available) or prune workspaces
 npm run cloner -- list
+npm run cloner -- list --json
 npm run cloner -- prune --older-than 7 --keep 3 --failed
 ```
 
@@ -174,9 +205,31 @@ npm run cloner -- https://example.com -o ./my-clone
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `<url>` | Seed URL to clone | Required |
-| `-p, --max-pages` | Maximum pages to crawl | 50 |
-| `-d, --max-depth` | Maximum crawl depth | 3 |
+| `<url>` | Seed URL to clone (omit for interactive console) | Required for one-shot clone |
+| `--full` | Clone all discoverable pages up to the page cap (default 2000) | false |
+| `--pages <spec>` | `all`, `first:N`, `first:auto`, `N`, `A-B`, `1,3,5`, or `/path,/other` (range/list use the estimate candidate list) | all |
+| `-p, --max-pages <n\|auto>` | Maximum pages to crawl, or `auto` to size from the site estimate | 50 (2000 with `--full`) |
+| `-d, --max-depth` | Maximum crawl depth | 3 (50 with `--full`) |
+| `--include <patterns...>` | Only crawl URLs matching any regex/substring | [] |
+| `--exclude <patterns...>` | Never crawl URLs matching any regex/substring | [] |
+| `--viewports <list>` | Screenshot viewports (`desktop,mobile,tablet`) | `desktop,mobile` |
+| `--concurrency <n>` | Parallel browser tabs | 3 |
+| `--fail-fast` | Verification: stop at first failing route, skip repairs | false |
+| `--serve` / `--port <n>` | Serve the clone after it completes | false / auto |
+
+### Commands
+
+| Command | Description |
+|---------|-------------|
+| `cloner [url] [options]` / `cloner clone <url>` | Clone a site (same options) |
+| `cloner menu` (alias `wizard`) | Interactive console |
+| `cloner estimate <url>` | Probe sitemaps + homepage links without cloning (`--json`, `--preview <n>`) |
+| `cloner run [clone-id]` | Serve a mirrored clone locally; no id opens a picker |
+| `cloner serve [clone-id]` | Same as `run` |
+| `cloner verify <clone-id>` | Re-run visual verification (`--viewport`, `--fail-fast`) |
+| `cloner test <clone-id>` | Verify a clone (mirror verifier or legacy test runner) |
+| `cloner list` | List workspaces (status, pages, size, runnable, created, URL) |
+| `cloner prune` | Delete old/failed workspaces |
 | `--allowed-domains` | Additional allowed domains | [] |
 | `--blocked-paths` | Paths to block | [] |
 | `--blocked-patterns` | Regex patterns to block | [] |

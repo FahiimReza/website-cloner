@@ -1,10 +1,12 @@
-import { program } from "commander";
+import { Command, program } from "commander";
 import * as fs from "fs/promises";
 import * as path from "path";
+import * as readline from "node:readline/promises";
+import { stdin as input, stdout as output } from "node:process";
 import { v4 as uuidv4 } from "uuid";
 import pino from "pino";
 import { loadConfig, createDefaultConfig, FullConfig } from "./config.js";
-import { CrawlOrchestrator, createCrawlOrchestrator } from "./crawler/index.js";
+import { CrawlOrchestrator, createCrawlOrchestrator, estimateSiteSize, resolvePagePlan, DEFAULT_FULL_MAX_PAGES, PagePlan, SiteEstimate } from "./crawler/index.js";
 import { TokenExtractor, createTokenExtractor } from "./analyzer/token-extractor.js";
 import { SpecBuilder, createSpecBuilder } from "./analyzer/spec-builder.js";
 import { Generator, createGenerator } from "./agent/generator.js";
@@ -16,39 +18,85 @@ import { createMirrorBuilder, MirrorResult } from "./mirror/mirror-builder.js";
 import { startStaticServer } from "./mirror/server.js";
 import { verifyMirror, MirrorVerificationReport } from "./agent/mirror-verifier.js";
 import { fetchCssTexts, harvestCssVariablesFromDir } from "./analyzer/css-harvester.js";
+import { CliOptions, CloneRequest, CloneResult, VerifyRequest } from "./cli-options.js";
+import {
+  normalizeSeedUrl,
+  validateSeedUrl,
+  printEstimate,
+  pickWorkspace,
+  createLineQueue,
+  startInteractiveMenu,
+  InteractiveActions,
+  yellow,
+  red,
+  green,
+  dim,
+  bold,
+} from "./cli-interactive.js";
 
 const logger = pino({ name: "cli" });
 
-interface CliOptions {
-  url: string;
-  maxPages?: number;
-  maxDepth?: number;
-  allowedDomains?: string[];
-  blockedPaths?: string[];
-  blockedPatterns?: string[];
-  authCookies?: string;
-  outputDir?: string;
-  dryRun?: boolean;
-  verbose?: boolean;
-  resume?: string;
-  skipCrawl?: boolean;
-  skipAnalyze?: boolean;
-  skipGenerate?: boolean;
-  skipVerify?: boolean;
-  verifyOnly?: boolean;
-  testRun?: boolean;
-  noTestRun?: boolean;
-  engine?: "mirror" | "macro";
+function parseOptionalInt(value: string | number | undefined, name: string): number | undefined {
+  if (value === undefined || value === "") return undefined;
+  const n = typeof value === "number" ? value : parseInt(String(value), 10);
+  if (!Number.isFinite(n) || n <= 0) throw new Error(`${name} must be a positive number (got "${value}")`);
+  return n;
 }
 
-async function main() {
-  program
-    .name("cloner")
-    .description("Autonomous Website & Architecture Cloner")
-    .version("1.0.0")
-    .argument("<url>", "Seed URL to clone")
-    .option("-p, --max-pages <number>", "Maximum pages to crawl", "50")
-    .option("-d, --max-depth <number>", "Maximum crawl depth", "3")
+interface ResolvedScope {
+  plan: PagePlan;
+  estimate?: SiteEstimate;
+}
+
+function resolveScopeFromOptions(cliOptions: CliOptions, seedUrl: string, estimate?: SiteEstimate): ResolvedScope {
+  const maxPagesRaw = cliOptions.maxPages;
+  const maxPagesAuto = typeof maxPagesRaw === "string" && maxPagesRaw.trim().toLowerCase() === "auto";
+  const maxPages = maxPagesAuto ? undefined : parseOptionalInt(maxPagesRaw, "--max-pages");
+  const maxDepth = parseOptionalInt(cliOptions.maxDepth, "--max-depth");
+  const includes = [...(cliOptions.include || [])];
+  const excludes = [...(cliOptions.exclude || []), ...(cliOptions.blockedPatterns || [])];
+  const plan = resolvePagePlan({
+    pageSpec: cliOptions.pages,
+    full: !!cliOptions.full,
+    maxPages,
+    maxPagesAuto,
+    maxDepth,
+    includes,
+    excludes,
+    candidates: estimate?.candidates,
+    estimatedPages: estimate?.estimatedPages,
+    hardCap: maxPages && cliOptions.full ? maxPages : DEFAULT_FULL_MAX_PAGES,
+  });
+  void seedUrl;
+  return { plan, estimate };
+}
+
+function needsSiteEstimate(cliOptions: CliOptions): boolean {
+  if (cliOptions.full) return true;
+  const pages = (cliOptions.pages || "").trim().toLowerCase();
+  if (!pages) {
+    return typeof cliOptions.maxPages === "string" && cliOptions.maxPages.trim().toLowerCase() === "auto";
+  }
+  if (pages === "all" || pages === "first:auto") return true;
+  if (/^\d+-\d+$/.test(pages)) return true;
+  if (/^\d+(,\d+)+$/.test(pages)) return true;
+  return false;
+}
+
+async function estimateForSeed(seedUrl: string): Promise<SiteEstimate> {
+  return estimateSiteSize(seedUrl, { timeoutMs: 10000 });
+}
+
+function addCloneOptions(cmd: Command): Command {
+  return cmd
+    .option("-p, --max-pages <number|auto>", "Max pages to crawl, or 'auto' to size the crawl from the site estimate (default: 50; 2000 with --full)")
+    .option("-d, --max-depth <number>", "Maximum crawl depth (default: 3; 50 with --full)")
+    .option("--full", "Clone the whole site — all discoverable pages up to the safety cap (--max-pages overrides the cap)", false)
+    .option("--pages <spec>", "Which pages to clone: all | first:N | N | A-B | 1,3,5 | /path,/other-path (range/list use the sitemap+homepage candidate list)")
+    .option("--include <patterns...>", "Only crawl URLs matching these regexes/substrings")
+    .option("--exclude <patterns...>", "Never crawl URLs matching these regexes/substrings")
+    .option("--viewports <list>", "Comma-separated screenshot viewports: desktop,mobile,tablet")
+    .option("--concurrency <number>", "Parallel browser tabs")
     .option("--allowed-domains <domains...>", "Additional allowed domains")
     .option("--blocked-paths <paths...>", "Paths to block from crawling")
     .option("--blocked-patterns <patterns...>", "Regex patterns to block")
@@ -64,9 +112,91 @@ async function main() {
     .option("--verify-only", "Run verification only on existing output", false)
     .option("--test-run", "Enable test run after generation (default: true)", true)
     .option("--no-test-run", "Disable test run after generation")
-    .option("--engine <engine>", "Clone engine: mirror (static snapshot, default) or macro (Next.js synthesis)", "mirror")
-    .action(async (url: string, options: CliOptions) => {
-      await runCloner(url, options);
+    .option("--fail-fast", "Verification: stop at first failing route and skip repairs", false)
+    .option("--serve", "Serve the clone after it completes", false)
+    .option("--port <number>", "Port for --serve (default: first free from 3000)")
+    .option("--engine <engine>", "Clone engine: mirror (static snapshot, default) or macro (Next.js synthesis)", "mirror");
+}
+
+async function runClonerAction(url: string, options: CliOptions): Promise<void> {
+  try {
+    const result = await runCloner(url, options);
+    if (!result.ok) process.exitCode = 1;
+  } catch (err) {
+    console.error(`clone failed: ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+  }
+}
+
+async function main() {
+  program
+    .name("cloner")
+    .description("Autonomous Website & Architecture Cloner — run with no arguments for the interactive console")
+    .version("1.0.0");
+
+  addCloneOptions(
+    program
+      .argument("[url]", "Seed URL to clone (omit for the interactive console)")
+      .action(async (url: string | undefined, _options: unknown, command: Command) => {
+        if (!url) {
+          if (process.stdin.isTTY) {
+            await startInteractiveMenu(buildInteractiveActions());
+          } else {
+            program.help();
+          }
+          return;
+        }
+        await runClonerAction(url, command.opts<CliOptions>());
+      })
+  );
+
+  addCloneOptions(
+    program
+      .command("clone <url>")
+      .description("Clone a site (same options as bare `cloner <url>`)")
+      .action(async (url: string, _options: unknown, command: Command) => {
+        // Root program declares the same option names; Commander stores values there for subcommand flags.
+        const options = { ...program.opts<CliOptions>(), ...command.opts<CliOptions>() };
+        await runClonerAction(url, options);
+      })
+  );
+
+  program
+    .command("menu")
+    .alias("wizard")
+    .description("Open the interactive console: clone, run, verify, list, estimate, prune")
+    .action(async () => {
+      await startInteractiveMenu(buildInteractiveActions());
+    });
+
+  program
+    .command("estimate <url>")
+    .description("Probe a site without cloning: sitemap + homepage candidate count and page list")
+    .option("--json", "Print the raw estimate as JSON", false)
+    .option("--preview <n>", "Number of candidate URLs to list", "40")
+    .action(async (url: string, options: { json?: boolean; preview?: string }) => {
+      try {
+        const seedUrl = validateSeedUrl(url);
+        const est = await estimateSiteSize(seedUrl, { timeoutMs: 10000 });
+        if (options.json) {
+          console.log(JSON.stringify(est, null, 2));
+          return;
+        }
+        console.log(`site: ${seedUrl}`);
+        printEstimate(est, parseInt(options.preview || "40", 10) || 40);
+      } catch (err) {
+        console.error(`estimate failed: ${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
+      }
+    });
+
+  program
+    .command("run [clone-id]")
+    .description("Run (serve) a cloned site locally; with no id, choose from a list")
+    .option("--port <number>", "Port to listen on (default: first free from 3000)")
+    .action(async (cloneId: string | undefined, _options: unknown, command: Command) => {
+      const options = { ...program.opts<{ port?: string }>(), ...command.opts<{ port?: string }>() };
+      await runOrPickCommand(cloneId, options.port ? parseInt(options.port, 10) : undefined);
     });
 
   program
@@ -77,8 +207,9 @@ async function main() {
     .option("--no-build", "Skip npm run build", false)
     .option("--viewport <list>", "Comma-separated viewport names to verify (desktop,mobile,tablet or WxH)")
     .option("--fail-fast", "Stop after the first failing route and skip repairs", false)
-    .action(async (cloneId: string, options: { port?: number; noInstall?: boolean; noBuild?: boolean; viewport?: string; failFast?: boolean }) => {
-      await runTestCommand(cloneId, options);
+    .action(async (cloneId: string, _options: unknown, command: Command) => {
+      const options = { ...program.opts<{ failFast?: boolean; port?: string }>(), ...command.opts<{ port?: string; noInstall?: boolean; noBuild?: boolean; viewport?: string; failFast?: boolean }>() };
+      await runTestCommand(cloneId, { ...options, port: options.port ? parseInt(String(options.port), 10) : undefined });
     });
 
   program
@@ -86,23 +217,27 @@ async function main() {
     .description("Verify a mirrored clone against the original screenshots")
     .option("--viewport <list>", "Comma-separated viewport names to verify (desktop,mobile,tablet or WxH)")
     .option("--fail-fast", "Stop after the first failing route and skip repairs", false)
-    .action(async (cloneId: string, options: { viewport?: string; failFast?: boolean }) => {
-      await runVerifyCommand(cloneId, options);
+    .action(async (cloneId: string, _options: unknown, command: Command) => {
+      const options = { ...program.opts<{ failFast?: boolean }>(), ...command.opts<{ viewport?: string; failFast?: boolean }>() };
+      const ok = await runVerifyCommand(cloneId, options);
+      if (!ok) process.exitCode = 1;
     });
 
   program
     .command("list")
-    .description("List clone workspaces with status, target and size")
-    .action(async () => {
-      await runListCommand();
+    .description("List clone workspaces with status, target, pages, size and runnable flag")
+    .option("--json", "Print workspace summaries as JSON", false)
+    .action(async (options: { json?: boolean }) => {
+      await runListCommand(options);
     });
 
   program
-    .command("serve <clone-id>")
-    .description("Serve a mirrored clone workspace locally")
+    .command("serve [clone-id]")
+    .description("Serve a mirrored clone workspace locally; with no id, choose from a list")
     .option("--port <number>", "Port to listen on (default: first free from 3000)")
-    .action(async (cloneId: string, options: { port?: string }) => {
-      await runServeCommand(cloneId, options.port ? parseInt(options.port, 10) : undefined);
+    .action(async (cloneId: string | undefined, _options: unknown, command: Command) => {
+      const options = { ...program.opts<{ port?: string }>(), ...command.opts<{ port?: string }>() };
+      await runOrPickCommand(cloneId, options.port ? parseInt(options.port, 10) : undefined);
     });
 
   program
@@ -124,19 +259,65 @@ async function main() {
   program.parse();
 }
 
-async function runCloner(seedUrl: string, cliOptions: CliOptions): Promise<void> {
+function buildInteractiveActions(): InteractiveActions {
+  const workspaceRoot = createWorkspaceManager().baseDir();
+  return {
+    workspaceRoot,
+    clone: (req) => runCloner(req.url, req),
+    listClones: () => createWorkspaceManager().listWorkspaceInfos(),
+    runClone: (id, port) => runServeCommand(id, port).then(() => undefined),
+    verifyClone: (id, opts) => runVerifyCommand(id, opts).then(() => undefined),
+    estimateSite: (url) => estimateSiteSize(url, { timeoutMs: 10000 }),
+    pruneClones: (opts) => createWorkspaceManager().prune(opts),
+  };
+}
+
+async function runCloner(seedUrlRaw: string, cliOptions: CliOptions): Promise<CloneResult> {
+  const seedUrl = validateSeedUrl(seedUrlRaw);
   const workspaceManager = createWorkspaceManager();
   const testRunEnabled = cliOptions.testRun !== false && !cliOptions.noTestRun;
+
+  // Resolve page scope before creating a workspace so bad specs fail fast with no junk folder.
+  let estimate: SiteEstimate | undefined;
+  let plan: PagePlan;
+  if (!cliOptions.resume && !cliOptions.verifyOnly) {
+    if (needsSiteEstimate(cliOptions)) {
+      console.log(`probing site size: ${seedUrl}`);
+      try {
+        estimate = await estimateForSeed(seedUrl);
+        console.log(
+          `estimate: ~${estimate.estimatedPages} page(s)  (sitemap ${estimate.sitemapUrls.length} from ${estimate.sitemapFiles.length} file(s), homepage links ${estimate.homepageLinks.length})`
+        );
+      } catch (err) {
+        logger.warn({ error: String(err) }, "Site estimate failed; continuing without it");
+      }
+    }
+    const resolved = resolveScopeFromOptions(cliOptions, seedUrl, estimate);
+    plan = resolved.plan;
+    if (plan.explicitUrls && plan.explicitUrls.length === 0) {
+      const spec = cliOptions.pages;
+      throw new Error(
+        `page selection "${spec}" produced 0 URLs` +
+          (estimate ? ` (candidate list has ${estimate.candidates.length} page(s))` : " (no sitemap/homepage candidate list available — try `cloner estimate <url>` or `--pages first:N`)")
+      );
+    }
+    console.log(`scope: ${plan.summary}`);
+  } else {
+    plan = resolveScopeFromOptions(cliOptions, seedUrl, estimate).plan;
+  }
 
   let workspacePaths: CloneWorkspacePaths;
   let manifest: CloneManifest;
 
   if (cliOptions.resume) {
-    workspacePaths = (await workspaceManager.loadWorkspace(cliOptions.resume))!;
-    if (!workspacePaths) {
-      logger.error({ cloneId: cliOptions.resume }, "Clone workspace not found");
-      process.exit(1);
+    const found = await workspaceManager.resolveWorkspace(cliOptions.resume);
+    if (!found) {
+      const matches = await workspaceManager.findWorkspaceMatches(cliOptions.resume);
+      const detail = matches.length > 1 ? ` (ambiguous: ${matches.join(", ")})` : "";
+      logger.error({ cloneId: cliOptions.resume, detail }, "Clone workspace not found");
+      return { cloneId: cliOptions.resume, ok: false, workspaceRoot: "" };
     }
+    workspacePaths = found;
     manifest = await workspaceManager.readManifest(workspacePaths.manifest);
     logger.info({ cloneId: manifest.cloneId }, "Resuming existing clone");
   } else {
@@ -150,15 +331,29 @@ async function runCloner(seedUrl: string, cliOptions: CliOptions): Promise<void>
 
   const config = loadConfig({
     seedUrl,
-    maxPages: cliOptions.maxPages,
-    maxDepth: cliOptions.maxDepth,
+    maxPages: plan.maxPages,
+    maxDepth: plan.maxDepth,
     allowedDomains: cliOptions.allowedDomains || [],
     blockedPaths: cliOptions.blockedPaths || [],
-    blockedPatterns: cliOptions.blockedPatterns || [],
+    blockedPatterns: [...(cliOptions.blockedPatterns || []), ...(cliOptions.exclude || [])],
     authCookies: cliOptions.authCookies ? JSON.parse(cliOptions.authCookies) : [],
     dryRun: cliOptions.dryRun,
     verbose: cliOptions.verbose,
     jobId: manifest.cloneId,
+    concurrency: parseOptionalInt(cliOptions.concurrency, "--concurrency"),
+    screenshotViewports: cliOptions.viewports
+      ? cliOptions.viewports.split(",").map((v) => v.trim()).filter(Boolean)
+      : undefined,
+  });
+
+  await workspaceManager.updateManifest(workspacePaths.manifest, {
+    scope: {
+      pages: plan.spec.raw,
+      full: plan.full,
+      maxPages: plan.maxPages,
+      maxDepth: plan.maxDepth,
+      viewports: config.crawler.screenshotViewports,
+    },
   });
 
   let siteSpec: SiteSpec | null = null;
@@ -166,7 +361,7 @@ async function runCloner(seedUrl: string, cliOptions: CliOptions): Promise<void>
 
   if (!cliOptions.skipCrawl && !cliOptions.verifyOnly) {
     await workspaceManager.updateStatus(workspacePaths.manifest, "crawling");
-    const crawlResult = await runCrawlPhase(config, workspacePaths);
+    const crawlResult = await runCrawlPhase(config, workspacePaths, plan);
     siteSpec = crawlResult.siteSpec;
     rawPages = crawlResult.rawPages;
     await workspaceManager.updateManifest(workspacePaths.manifest, {
@@ -180,7 +375,7 @@ async function runCloner(seedUrl: string, cliOptions: CliOptions): Promise<void>
   if (!siteSpec && !cliOptions.verifyOnly) {
     logger.error("No site spec available, exiting");
     await workspaceManager.setError(workspacePaths.manifest, "No site spec available");
-    process.exit(1);
+    return { cloneId: manifest.cloneId, ok: false, workspaceRoot: workspacePaths.root };
   }
 
   if (!cliOptions.skipAnalyze && !cliOptions.verifyOnly && siteSpec) {
@@ -226,15 +421,17 @@ async function runCloner(seedUrl: string, cliOptions: CliOptions): Promise<void>
     }
     if (testRunEnabled && !cliOptions.verifyOnly) {
       await workspaceManager.updateStatus(workspacePaths.manifest, "testing");
-      const report = await runMirrorVerify(config, workspacePaths);
+      const report = await runMirrorVerify(config, workspacePaths, { failFast: cliOptions.failFast });
       await workspaceManager.updateManifest(workspacePaths.manifest, {
         artifactPaths: { ...manifest.artifactPaths, verification: workspacePaths.verification },
       });
+      printMirrorReport(report);
       if (!report.passed) {
         await workspaceManager.setError(workspacePaths.manifest, `mirror verification failed: ${report.routesFailed}/${report.routesChecked} routes`);
         logger.error({ cloneId: manifest.cloneId, failed: report.routesFailed }, "Mirror verification failed");
-        process.exitCode = 1;
-        return;
+        console.log(`\nmirror failed verification: ${manifest.cloneId} (${report.routesFailed}/${report.routesChecked} routes)`);
+        console.log(`inspect: ${path.join(workspacePaths.verification, "contact-sheet.html")}`);
+        return { cloneId: manifest.cloneId, ok: false, workspaceRoot: workspacePaths.root };
       }
     }
     await workspaceManager.updateStatus(workspacePaths.manifest, "completed");
@@ -242,9 +439,13 @@ async function runCloner(seedUrl: string, cliOptions: CliOptions): Promise<void>
     const routes = await fs.readFile(routesFile, "utf-8").then((t) => JSON.parse(t)).catch(() => ({}));
     const count = Object.keys(routes).filter((k) => k !== "*").length;
     logger.info({ cloneId: manifest.cloneId, routes: count, spa: !!routes["*"] }, "Mirror clone completed");
-    console.log(`\nmirror ready: ${manifest.cloneId}`);
-    console.log(`serve it:  npx tsx src/cli.ts serve ${manifest.cloneId}`);
-    return;
+    console.log(`\nmirror ready: ${manifest.cloneId}  (${count} route(s), ${plan.summary})`);
+    console.log(`run it:    npx tsx src/cli.ts run ${manifest.cloneId}`);
+    if (cliOptions.serve) {
+      const port = parseOptionalInt(cliOptions.port, "--port");
+      await runServeCommand(manifest.cloneId, port);
+    }
+    return { cloneId: manifest.cloneId, ok: true, workspaceRoot: workspacePaths.root };
   }
 
   if (!cliOptions.skipGenerate && !cliOptions.verifyOnly && siteSpec) {
@@ -270,17 +471,19 @@ async function runCloner(seedUrl: string, cliOptions: CliOptions): Promise<void>
     } else {
       await workspaceManager.setError(workspacePaths.manifest, testResult.error || "Test run failed");
       logger.error({ cloneId: manifest.cloneId, error: testResult.error }, "Test run failed");
+      return { cloneId: manifest.cloneId, ok: false, workspaceRoot: workspacePaths.root };
     }
   } else {
     await workspaceManager.updateStatus(workspacePaths.manifest, "completed");
     logger.info("Site cloner completed successfully (test run disabled)");
     printManualCommands(workspacePaths.app);
   }
+  return { cloneId: manifest.cloneId, ok: true, workspaceRoot: workspacePaths.root };
 }
 
 async function runTestCommand(cloneId: string, options: { port?: number; noInstall?: boolean; noBuild?: boolean; viewport?: string; failFast?: boolean }): Promise<void> {
   const workspaceManager = createWorkspaceManager();
-  const workspacePaths = await workspaceManager.loadWorkspace(cloneId);
+  const workspacePaths = await workspaceManager.resolveWorkspace(cloneId);
 
   if (!workspacePaths) {
     logger.error({ cloneId }, "Clone workspace not found");
@@ -295,8 +498,8 @@ async function runTestCommand(cloneId: string, options: { port?: number; noInsta
     .then(() => true)
     .catch(() => false);
   if (mirrorRoutes) {
-    await runVerifyCommand(cloneId, { viewport: options.viewport, failFast: options.failFast });
-    if (process.exitCode === 1) process.exit(1);
+    const ok = await runVerifyCommand(manifest.cloneId, { viewport: options.viewport, failFast: options.failFast });
+    if (!ok) process.exit(1);
     return;
   }
 
@@ -343,24 +546,41 @@ function printManualCommands(appPath: string): void {
   console.log("===============================\n");
 }
 
-async function runCrawlPhase(config: FullConfig, workspacePaths: CloneWorkspacePaths): Promise<{ siteSpec: SiteSpec; rawPages: PageSpec[] }> {
-  logger.info("Starting crawl phase");
+async function runCrawlPhase(
+  config: FullConfig,
+  workspacePaths: CloneWorkspacePaths,
+  plan?: PagePlan
+): Promise<{ siteSpec: SiteSpec; rawPages: PageSpec[] }> {
+  logger.info(
+    {
+      maxPages: plan?.maxPages ?? config.maxPages ?? 50,
+      maxDepth: plan?.maxDepth ?? config.maxDepth ?? 3,
+      explicitUrls: plan?.explicitUrls?.length,
+      includes: plan?.includeRegexes.map((r) => r.source),
+    },
+    "Starting crawl phase"
+  );
 
-  const orchestrator = await createCrawlOrchestrator({
+  const orchestratorOptions = {
     jobId: config.jobId!,
     seedUrl: config.seedUrl,
-    maxPages: config.maxPages ?? 50,
-    maxDepth: config.maxDepth ?? 3,
+    maxPages: plan?.maxPages ?? config.maxPages ?? 50,
+    maxDepth: plan?.maxDepth ?? config.maxDepth ?? 3,
     allowedDomains: config.allowedDomains ?? [],
     blockedPaths: config.blockedPaths ?? [],
     blockedPatterns: config.blockedPatterns ?? [],
     authCookies: config.authCookies ?? [],
     config: config.crawler,
     workspacePath: workspacePaths.raw,
+    includedPatterns: plan?.includeRegexes.length ? plan.includeRegexes.map((r) => r.source) : config.includedPatterns,
+    explicitUrls: plan?.explicitUrls,
+    followLinks: plan?.followLinks !== false,
     onProgress: (progress: { jobId: string; pagesDiscovered: number; pagesCrawled: number; pagesFailed: number; queueSize: number; currentUrl?: string; status: "pending" | "running" | "completed" | "failed" | "cancelled"; errors: string[] }) => {
       logger.info(progress, "Crawl progress");
     },
-  });
+  };
+
+  const orchestrator = await createCrawlOrchestrator(orchestratorOptions);
 
   const result = await orchestrator.run();
 
@@ -515,13 +735,22 @@ function printMirrorReport(report: MirrorVerificationReport): void {
   );
 }
 
-async function runVerifyCommand(cloneId: string, options: { viewport?: string; failFast?: boolean } = {}): Promise<void> {
-  const wm = createWorkspaceManager();
-  const workspacePaths = await wm.loadWorkspace(cloneId);
-  if (!workspacePaths) {
-    logger.error({ cloneId }, "Clone workspace not found");
-    process.exit(1);
+async function resolveOrReport(wm: WorkspaceManager, cloneId: string): Promise<CloneWorkspacePaths | null> {
+  const found = await wm.resolveWorkspace(cloneId);
+  if (found) return found;
+  const matches = await wm.findWorkspaceMatches(cloneId);
+  if (matches.length > 1) {
+    console.error(`ambiguous clone id "${cloneId}" — matches: ${matches.join(", ")}`);
+  } else {
+    console.error(`clone workspace not found: ${cloneId}  (try: cloner list)`);
   }
+  return null;
+}
+
+async function runVerifyCommand(cloneId: string, options: { viewport?: string; failFast?: boolean } = {}): Promise<boolean> {
+  const wm = createWorkspaceManager();
+  const workspacePaths = await resolveOrReport(wm, cloneId);
+  if (!workspacePaths) return false;
   const manifest = await wm.readManifest(workspacePaths.manifest);
   const config = loadConfig({ seedUrl: manifest.seedUrl });
   const viewportFilter = parseViewportFilter(options.viewport);
@@ -536,26 +765,26 @@ async function runVerifyCommand(cloneId: string, options: { viewport?: string; f
   const reportPath = path.join(workspacePaths.verification, "verification-report.json");
   console.log(`report: ${reportPath}`);
   if (report.contactSheet) console.log(`contact sheet: ${report.contactSheet}`);
-  if (!report.passed) process.exitCode = 1;
+  return report.passed;
 }
 
-async function runServeCommand(cloneId: string, port?: number): Promise<void> {
+async function runServeCommand(cloneId: string, port?: number): Promise<boolean> {
   const wm = createWorkspaceManager();
-  const workspacePaths = await wm.loadWorkspace(cloneId);
-  if (!workspacePaths) {
-    logger.error({ cloneId }, "Clone workspace not found");
-    process.exit(1);
-  }
+  const workspacePaths = await resolveOrReport(wm, cloneId);
+  if (!workspacePaths) return false;
+  const manifest = await wm.readManifest(workspacePaths.manifest).catch(() => null);
+  const resolvedId = manifest?.cloneId || cloneId;
   const snapshotDir = path.join(workspacePaths.root, "snapshot");
   const routes = await fs.readFile(path.join(snapshotDir, "routes.json"), "utf-8").then((t) => JSON.parse(t)).catch(() => null);
   if (!routes) {
-    logger.error({ cloneId }, "No mirror snapshot found; run a clone with --engine mirror first");
-    process.exit(1);
+    console.error(`no mirror snapshot for ${resolvedId}; run a clone with the mirror engine first`);
+    return false;
   }
   const handle = await startStaticServer({ rootDir: snapshotDir, port });
-  console.log(`serving ${cloneId} at ${handle.url}`);
+  console.log(`serving ${resolvedId} at ${handle.url}`);
   for (const route of Object.keys(routes).filter((r) => r !== "*").sort()) console.log(`  ${handle.url}${route}`);
   if (routes["*"]) console.log(`  catch-all: SPA shell + nearest section fallback`);
+  console.log("Ctrl+C to stop");
   const shutdown = async () => {
     await handle.close();
     process.exit(0);
@@ -563,6 +792,27 @@ async function runServeCommand(cloneId: string, port?: number): Promise<void> {
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
   await new Promise(() => {});
+  return true;
+}
+
+async function runOrPickCommand(cloneId: string | undefined, port?: number): Promise<void> {
+  if (cloneId) {
+    const ok = await runServeCommand(cloneId, port);
+    if (!ok) process.exitCode = 1;
+    return;
+  }
+  const wm = createWorkspaceManager();
+  const infos = await wm.listWorkspaceInfos();
+  const rl = readline.createInterface({ input, output });
+  let picked;
+  try {
+    picked = await pickWorkspace(createLineQueue(rl), infos, "Run a clone (serve locally)", { runnableOnly: true, allowCancel: true });
+  } finally {
+    rl.close();
+  }
+  if (!picked) return;
+  const ok = await runServeCommand(picked.id, port);
+  if (!ok) process.exitCode = 1;
 }
 
 async function enforceWorkspaceCap(workspaceManager: WorkspaceManager, cloneId: string, config: FullConfig): Promise<void> {
@@ -574,22 +824,27 @@ async function enforceWorkspaceCap(workspaceManager: WorkspaceManager, cloneId: 
   }
 }
 
-async function runListCommand(): Promise<void> {
+async function runListCommand(options: { json?: boolean } = {}): Promise<void> {
   const wm = createWorkspaceManager();
-  const ids = await wm.listWorkspaces();
-  if (ids.length === 0) {
-    console.log("no clones yet");
+  const infos = await wm.listWorkspaceInfos();
+  if (options.json) {
+    console.log(JSON.stringify(infos.map(({ manifest: _m, ...rest }) => rest), null, 2));
     return;
   }
-  for (const id of ids) {
-    try {
-      const m = await wm.readManifest(path.join(wm.baseDir(), id, "manifest.json"));
-      const bytes = await wm.getWorkspaceSizeBytes(id);
-      console.log(`${id}  ${m.status.padEnd(11)}  ${(bytes / 1024 / 1024).toFixed(1).padStart(7)} MB  ${m.assignedPort ?? "-"}  ${m.seedUrl}`);
-    } catch {
-      console.log(`${id}  (no manifest)`);
-    }
+  if (infos.length === 0) {
+    console.log(`no clones yet  (${wm.baseDir()})`);
+    return;
   }
+  console.log(`${"#".padStart(2)}  ${"clone id".padEnd(44)} ${"status".padEnd(10)} ${"pages".padStart(5)} ${"size".padStart(9)}  run       created           url`);
+  infos.forEach((w, i) => {
+    const size = w.sizeBytes >= 1024 * 1024 ? `${(w.sizeBytes / 1024 / 1024).toFixed(1)} MB` : `${(w.sizeBytes / 1024).toFixed(0)} KB`;
+    const pages = w.pages !== undefined ? String(w.pages) : "-";
+    const run = w.runnable ? "yes" : "no";
+    const created = (w.createdAt || "").slice(0, 16).replace("T", " ");
+    console.log(
+      `${String(i + 1).padStart(2)}  ${w.id.padEnd(44)} ${w.status.padEnd(10)} ${pages.padStart(5)} ${size.padStart(9)}  ${run.padEnd(9)} ${created.padEnd(16)}  ${w.seedUrl}`
+    );
+  });
 }
 
 async function runGeneratePhase(siteSpec: SiteSpec, config: FullConfig, workspacePaths: CloneWorkspacePaths): Promise<void> {

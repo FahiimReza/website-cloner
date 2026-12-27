@@ -192,6 +192,9 @@ export const CliConfigSchema = z.object({
   allowedDomains: z.array(z.string()).optional(),
   blockedPaths: z.array(z.string()).optional(),
   blockedPatterns: z.array(z.string()).optional(),
+  includedPatterns: z.array(z.string()).optional(),
+  screenshotViewports: z.array(z.string()).optional(),
+  concurrency: z.number().int().positive().optional(),
   authCookies: z.array(z.object({
     name: z.string(),
     value: z.string(),
@@ -282,13 +285,16 @@ export function loadConfig(cliArgs: Partial<CliConfig> = {}): FullConfig {
     allowedDomains: cliArgs.allowedDomains,
     blockedPaths: cliArgs.blockedPaths,
     blockedPatterns: cliArgs.blockedPatterns,
+    includedPatterns: cliArgs.includedPatterns,
+    screenshotViewports: cliArgs.screenshotViewports,
+    concurrency: cliArgs.concurrency,
     authCookies: cliArgs.authCookies,
     dryRun: cliArgs.dryRun,
     verbose: cliArgs.verbose,
     resumeFrom: cliArgs.resumeFrom,
     jobId: cliArgs.jobId,
     crawler: {
-      maxConcurrency: getEnvInt(envVars, "CRAWL_MAX_CONCURRENCY", 3),
+      maxConcurrency: cliArgs.concurrency ?? getEnvInt(envVars, "CRAWL_MAX_CONCURRENCY", 3),
       requestTimeout: getEnvInt(envVars, "CRAWL_REQUEST_TIMEOUT", 30000),
       navigationTimeout: getEnvInt(envVars, "CRAWL_NAVIGATION_TIMEOUT", 60000),
       scrollPause: getEnvInt(envVars, "CRAWL_SCROLL_PAUSE", 1500),
@@ -309,8 +315,10 @@ export function loadConfig(cliArgs: Partial<CliConfig> = {}): FullConfig {
         isLandscape: false,
       },
       userAgent: getEnvString(envVars, "CRAWL_USER_AGENT", "Mozilla/5.0 (compatible; SiteCloner/1.0; +https://github.com/site-cloner)"),
-      screenshotViewports: getEnvString(envVars, "CRAWL_SCREENSHOT_VIEWPORTS", "desktop,mobile")
-        .split(",")
+      screenshotViewports: (cliArgs.screenshotViewports && cliArgs.screenshotViewports.length
+        ? cliArgs.screenshotViewports
+        : getEnvString(envVars, "CRAWL_SCREENSHOT_VIEWPORTS", "desktop,mobile").split(",")
+      )
         .map((s) => s.trim())
         .filter(Boolean),
     },
