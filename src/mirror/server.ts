@@ -111,6 +111,59 @@ export async function startStaticServer(options: StaticServerOptions): Promise<S
     apiRoutes = {};
   }
 
+  // Original URL -> local asset path. Used for runtime requests that bypass the
+  // rewritten HTML (Next.js chunks under /_next/, optimizer calls like
+  // /_next/image?url=..., root-relative media fetched by client scripts).
+  const assetByRelative = new Map<string, string>();
+  const assetHosts: string[] = [];
+  try {
+    const assets = JSON.parse(await fs.readFile(path.join(rootDir, "assets.json"), "utf-8")) as Record<string, string>;
+    for (const [original, local] of Object.entries(assets)) {
+      try {
+        const u = new URL(original);
+        const rel = `${u.pathname}${u.search}`;
+        if (!assetByRelative.has(rel)) assetByRelative.set(rel, local);
+        const hostName = u.hostname.toLowerCase();
+        if (!assetHosts.includes(hostName)) assetHosts.push(hostName);
+      } catch {
+        // non-URL keys are ignored
+      }
+    }
+  } catch {
+    assetByRelative.clear();
+  }
+  // Also include host directories present in _assets even if assets.json is missing entries.
+  try {
+    for (const entry of await fs.readdir(path.join(rootDir, "_assets"), { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        const h = entry.name.toLowerCase();
+        if (!assetHosts.includes(h)) assetHosts.push(h);
+      }
+    }
+  } catch {
+    // no _assets dir
+  }
+  const resolveMirroredAsset = (pathname: string, search: string): string | null => {
+    const mapped = assetByRelative.get(`${pathname}${search}`) || (!search ? assetByRelative.get(pathname) : undefined);
+    if (mapped) {
+      const target = safeJoin(rootDir, mapped);
+      if (target && fsSync.existsSync(target)) return target;
+    }
+    // Next.js runtime emits absolute /_next/..., /media-backend/... etc.; map to <host>/<path>.
+    if (pathname.startsWith("/_assets/")) return null;
+    for (const h of assetHosts) {
+      const target = safeJoin(rootDir, path.join("_assets", h, pathname));
+      if (target && fsSync.existsSync(target)) {
+        try {
+          if (!fsSync.statSync(target).isDirectory()) return target;
+        } catch {
+          // unreadable
+        }
+      }
+    }
+    return null;
+  };
+
   const sendFile = async (res: http.ServerResponse, filePath: string, method: string, extraHeaders: Record<string, string> = {}) => {
     const stat = await fs.stat(filePath);
     const ext = path.extname(filePath).toLowerCase();
@@ -201,6 +254,16 @@ export async function startStaticServer(options: StaticServerOptions): Promise<S
         res.writeHead(405, { "content-type": "text/plain" });
         res.end("method not allowed");
         return;
+      }
+
+      // Runtime asset requests the HTML rewrite could not cover: Next.js chunk
+      // loader, image optimizer, client-side fetches of root-relative media.
+      if (!routes[pathname]) {
+        const asset = resolveMirroredAsset(pathname, urlObj.search);
+        if (asset) {
+          await sendFile(res, asset, method, { "x-mirror-asset": "fallback" });
+          return;
+        }
       }
 
       // Route table from the snapshot: exact, clean URL, .html, /index.html.
