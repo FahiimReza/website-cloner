@@ -15,6 +15,7 @@ import { TestRunner, createTestRunner } from "./agent/test-runner.js";
 import { createMirrorBuilder, MirrorResult } from "./mirror/mirror-builder.js";
 import { startStaticServer } from "./mirror/server.js";
 import { verifyMirror, MirrorVerificationReport } from "./agent/mirror-verifier.js";
+import { fetchCssTexts, harvestCssVariablesFromDir } from "./analyzer/css-harvester.js";
 
 const logger = pino({ name: "cli" });
 
@@ -201,6 +202,23 @@ async function runCloner(seedUrl: string, cliOptions: CliOptions): Promise<void>
         },
       });
       await enforceWorkspaceCap(workspaceManager, workspacePaths.root, config);
+
+      // Merge custom properties from every downloaded stylesheet (including @import'd ones).
+      const snapshotVars = await harvestCssVariablesFromDir(workspacePaths.snapshot);
+      const specPath = path.join(workspacePaths.spec, "site-spec.json");
+      try {
+        const spec = JSON.parse(await fs.readFile(specPath, "utf-8")) as SiteSpec;
+        if (spec.designTokens) {
+          const merged: Record<string, string> = { ...(spec.designTokens.rawCssVariables || {}) };
+          for (const [name, value] of Object.entries(snapshotVars)) merged[name] = value;
+          spec.designTokens.rawCssVariables = merged;
+          spec.cssVariables = { ...(spec.cssVariables || {}), ...Object.fromEntries(Object.entries(merged).map(([k, v]) => [`--${k}`, v])) };
+          await fs.writeFile(specPath, JSON.stringify(spec, null, 1));
+          logger.info({ cssVariables: Object.keys(merged).length }, "Merged stylesheet CSS variables into spec");
+        }
+      } catch {
+        // spec missing or unreadable: skip merge
+      }
     }
     if (testRunEnabled && !cliOptions.verifyOnly) {
       await workspaceManager.updateStatus(workspacePaths.manifest, "testing");
@@ -218,8 +236,8 @@ async function runCloner(seedUrl: string, cliOptions: CliOptions): Promise<void>
     await workspaceManager.updateStatus(workspacePaths.manifest, "completed");
     const routesFile = path.join(workspacePaths.snapshot, "routes.json");
     const routes = await fs.readFile(routesFile, "utf-8").then((t) => JSON.parse(t)).catch(() => ({}));
-    const count = Object.keys(routes).length;
-    logger.info({ cloneId: manifest.cloneId, routes: count }, "Mirror clone completed");
+    const count = Object.keys(routes).filter((k) => k !== "*").length;
+    logger.info({ cloneId: manifest.cloneId, routes: count, spa: !!routes["*"] }, "Mirror clone completed");
     console.log(`\nmirror ready: ${manifest.cloneId}`);
     console.log(`serve it:  npx tsx src/cli.ts serve ${manifest.cloneId}`);
     return;
@@ -379,9 +397,19 @@ async function runAnalyzePhase(siteSpec: SiteSpec, config: FullConfig, workspace
     extractCssVariables: config.analyzer.extractCssVariables,
   });
 
-  const designTokens = tokenExtractor.extractFromPages(
-    rawPages.map((p: PageSpec) => ({ url: p.url, elements: p.elements }))
+  const pagesWithCss = await Promise.all(
+    rawPages.map(async (p: PageSpec) => {
+      const cssUrls = (p.assets || [])
+        .filter((a) => a.type === "css" || /\.css(\?|$)/i.test(a.url))
+        .map((a) => a.url);
+      const computedStyles = cssUrls.length
+        ? await fetchCssTexts(cssUrls, config.crawler.userAgent, Math.min(config.crawler.requestTimeout, 10000))
+        : undefined;
+      return { url: p.url, elements: p.elements, computedStyles };
+    })
   );
+
+  const designTokens = tokenExtractor.extractFromPages(pagesWithCss);
 
   const specBuilder = createSpecBuilder({
     jobId: config.jobId!,
@@ -442,6 +470,7 @@ async function runMirrorVerify(config: FullConfig, workspacePaths: CloneWorkspac
     pixelmatchThreshold: config.verifier.pixelmatchThreshold,
     captureFullPage: config.verifier.captureFullPage,
     viewport: { width: config.crawler.viewport.width, height: config.crawler.viewport.height },
+    maxRepairAttempts: config.verifier.maxMirrorRepairAttempts,
   });
 }
 
@@ -449,11 +478,15 @@ function printMirrorReport(report: MirrorVerificationReport): void {
   for (const c of report.checks) {
     const status = c.passed ? "PASS" : "FAIL";
     const diffPct = (c.visualDiffRatio * 100).toFixed(2);
+    const repairTag = c.repaired ? `  [repaired: ${(c.repairActions || []).length}]` : "";
     console.log(
-      `${status}  ${c.route.padEnd(28)} diff ${diffPct.padStart(6)}%  console ${c.consoleErrors.length}  netfail ${c.failedRequests.length}${c.error ? `  (${c.error})` : ""}`
+      `${status}  ${c.route.padEnd(28)} diff ${diffPct.padStart(6)}%  console ${c.consoleErrors.length}  netfail ${c.failedRequests.length}${repairTag}${c.error ? `  (${c.error})` : ""}`
     );
   }
-  console.log(`${report.passed ? "PASSED" : "FAILED"}  ${report.routesPassed}/${report.routesChecked} routes  ${(report.durationMs / 1000).toFixed(1)}s`);
+  const repairSummary = report.repairIterations
+    ? `  repairs ${report.repairIterations} round(s), ${report.repairActionsTotal} action(s)`
+    : "";
+  console.log(`${report.passed ? "PASSED" : "FAILED"}  ${report.routesPassed}/${report.routesChecked} routes${repairSummary}  ${(report.durationMs / 1000).toFixed(1)}s`);
 }
 
 async function runVerifyCommand(cloneId: string): Promise<void> {
@@ -493,7 +526,8 @@ async function runServeCommand(cloneId: string, port?: number): Promise<void> {
   }
   const handle = await startStaticServer({ rootDir: snapshotDir, port });
   console.log(`serving ${cloneId} at ${handle.url}`);
-  for (const route of Object.keys(routes).sort()) console.log(`  ${handle.url}${route}`);
+  for (const route of Object.keys(routes).filter((r) => r !== "*").sort()) console.log(`  ${handle.url}${route}`);
+  if (routes["*"]) console.log(`  catch-all: SPA shell + nearest section fallback`);
   const shutdown = async () => {
     await handle.close();
     process.exit(0);

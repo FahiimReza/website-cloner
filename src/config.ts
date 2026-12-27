@@ -158,6 +158,7 @@ export const VerifierConfigSchema = z.object({
   comparePerformance: z.boolean().default(false),
   generateDiffImages: z.boolean().default(true),
   strictMode: z.boolean().default(false),
+  maxMirrorRepairAttempts: z.number().int().nonnegative().default(2),
 });
 
 export type VerifierConfig = z.infer<typeof VerifierConfigSchema>;
@@ -326,6 +327,7 @@ export function loadConfig(cliArgs: Partial<CliConfig> = {}): FullConfig {
       maxVisualDiff: getEnvFloat(envVars, "VERIFY_MAX_VISUAL_DIFF", 0.05),
       consoleErrorsAllowed: getEnvInt(envVars, "VERIFY_CONSOLE_ERRORS_ALLOWED", 0),
       networkErrorsAllowed: getEnvInt(envVars, "VERIFY_NETWORK_ERRORS_ALLOWED", 0),
+      maxMirrorRepairAttempts: getEnvInt(envVars, "VERIFY_MIRROR_REPAIR_ATTEMPTS", 2),
     },
     workspace: {
       root: getEnvString(envVars, "WORKSPACE_ROOT", "./workspace"),

@@ -80,12 +80,36 @@ VERIFY_MAX_VISUAL_DIFF=0.05
 ### Basic Clone
 
 ```bash
-# Full pipeline: crawl → analyze → generate → verify
+# Full pipeline: crawl → analyze → mirror snapshot → verify (default engine: mirror)
 npm run cloner -- https://example.com --max-pages 20 --max-depth 3
 
 # Or using the built binary
 ./dist/cli.js https://example.com -p 20 -d 3
+
+# Serve the mirrored clone later
+npm run cloner -- serve <clone-id> --port 4500
+
+# Re-verify a clone (runs asset/title repair passes on failure)
+npm run cloner -- verify <clone-id>
+npm run cloner -- test <clone-id>
+
+# List or prune workspaces
+npm run cloner -- list
+npm run cloner -- prune --older-than 7 --keep 3 --failed
 ```
+
+### Mirror engine (default)
+
+`--engine mirror` produces a static, self-contained snapshot of the site under
+`workspace/<clone-id>/snapshot/`: every page is rewritten to local `_assets/`, CSS
+`url()` / `@import` references are localised, internal links become root-relative, and
+the built-in server handles clean URLs (`/about` → `/about.html`), section prefixes
+(`/about/team` → `/about`), and SPA shells (catch-all route `*` recorded in
+`routes.json`). Verification boots the snapshot, pixel-compares every route against the
+original crawl screenshot, checks titles / console errors / failed local requests, and
+runs a bounded repair loop that restores missing assets and patches titles before
+re-checking failed routes. The legacy synthesis pipeline remains available with
+`--engine macro`.
 
 ### Advanced Options
 
@@ -127,24 +151,32 @@ npm run cloner -- https://example.com -o ./my-clone
 | `--skip-generate` | Skip generation | false |
 | `--skip-verify` | Skip verification | false |
 | `--verify-only` | Run verification only | false |
+| `--engine` | `mirror` (static snapshot) or `macro` (Next.js synthesis) | `mirror` |
+| `--test-run` / `--no-test-run` | Verify the clone after generation | `true` |
 
 ## Output Structure
 
 ```
-workspace/<job-id>/
+workspace/<clone-id>/
+├── manifest.json           # status, engine, artifact paths, mirror stats
 ├── raw/                    # Raw crawl artifacts per page
-│   └── <page-hash>/
-│       ├── page-spec.json
-│       ├── dom-tree.json
-│       ├── compressed-dom.txt
-│       └── screenshots/
+│   ├── pages/<slug>/
+│   │   ├── page-spec.json
+│   │   └── page.html
+│   └── screenshots/        # Original full-page captures (baseline)
 ├── spec/
-│   └── site-spec.json      # Complete intermediate representation
+│   └── site-spec.json      # Compact IR: pages, design tokens, CSS variables
+├── snapshot/               # Self-contained mirror (default engine)
+│   ├── routes.json         # Route map (+ "*" for SPA shell when detected)
+│   ├── assets.json         # original URL -> local path
+│   ├── pages/<slug>/index.html
+│   ├── _assets/<host>/...
+│   └── screenshots/
 ├── verification/
-│   ├── iter-1-*.png        # Verification screenshots
+│   ├── clone-*.png         # Re-captured screenshots
 │   ├── diff-*.png          # Visual diffs
 │   └── verification-report.json
-└── output-app/             # Generated Next.js project
+└── mirror/                 # Legacy synthesis output path (macro engine)
     ├── app/
     │   ├── layout.tsx
     │   ├── page.tsx

@@ -87,19 +87,59 @@ export async function startStaticServer(options: StaticServerOptions): Promise<S
     routes = {};
   }
 
-  const sendFile = async (res: http.ServerResponse, filePath: string, method: string) => {
+  const sendFile = async (res: http.ServerResponse, filePath: string, method: string, extraHeaders: Record<string, string> = {}) => {
     const stat = await fs.stat(filePath);
     const ext = path.extname(filePath).toLowerCase();
     res.writeHead(200, {
       "content-type": MIME[ext] || "application/octet-stream",
       "content-length": stat.size,
       "cache-control": "no-cache",
+      ...extraHeaders,
     });
     if (method === "HEAD") {
       res.end();
       return;
     }
     fsSync.createReadStream(filePath).pipe(res);
+  };
+
+  // Docker/static hosts not involved: this mirrors how Next/Astro/etc. resolve clean URLs locally.
+  const resolveHtmlRoute = (pathname: string): { file: string; kind: string } | null => {
+    const clean = pathname.replace(/\/+$/, "") || "/";
+    const variants = [
+      pathname,
+      clean,
+      `${clean}/`,
+      `${clean}.html`,
+      clean === "/" ? "/index.html" : `${clean}/index.html`,
+    ];
+    for (const v of variants) {
+      if (routes[v]?.file) return { file: routes[v].file, kind: "exact" };
+    }
+    return null;
+  };
+
+  const resolveCatchAll = (pathname: string): { file: string; kind: string } | null => {
+    // Longest crawled section prefix wins (e.g. /blog/post-1 -> /blog).
+    const clean = pathname.replace(/\/+$/, "") || "/";
+    const normalizedRoutes = Object.keys(routes)
+      .filter((k) => k !== "*")
+      .map((k) => ({
+        key: k,
+        prefix: (k.replace(/\/index\.html$/i, "").replace(/\.html$/i, "").replace(/\/+$/, "") || "/"),
+      }))
+      .filter((r) => r.prefix !== "/");
+    const candidates = normalizedRoutes
+      .filter((r) => clean === r.prefix || clean.startsWith(r.prefix + "/"))
+      .sort((a, b) => b.prefix.length - a.prefix.length);
+    if (candidates.length > 0) {
+      const winner = candidates[0];
+      return { file: routes[winner.key].file, kind: "prefix" };
+    }
+    // SPA shell explicitly recorded by the mirror builder, then root.
+    if (routes["*"]?.file) return { file: routes["*"].file, kind: "spa-shell" };
+    if (routes["/"]?.file) return { file: routes["/"].file, kind: "spa-shell" };
+    return null;
   };
 
   const server = http.createServer(async (req, res) => {
@@ -113,15 +153,13 @@ export async function startStaticServer(options: StaticServerOptions): Promise<S
       const urlObj = new URL(req.url || "/", `http://${host}:${port}`);
       let pathname = decodeURIComponent(urlObj.pathname);
 
-      // Route table from the snapshot (handles /about.html, /about, /).
-      const routeVariants = [pathname, pathname.replace(/\/+$/, "") || "/", pathname.endsWith("/") ? pathname + "index.html" : pathname + "/"];
-      for (const v of routeVariants) {
-        if (routes[v]?.file) {
-          const target = safeJoin(rootDir, routes[v].file);
-          if (target && fsSync.existsSync(target)) {
-            await sendFile(res, target, method);
-            return;
-          }
+      // Route table from the snapshot: exact, clean URL, .html, /index.html.
+      const htmlRoute = resolveHtmlRoute(pathname);
+      if (htmlRoute) {
+        const target = safeJoin(rootDir, htmlRoute.file);
+        if (target && fsSync.existsSync(target)) {
+          await sendFile(res, target, method);
+          return;
         }
       }
 
@@ -149,14 +187,16 @@ export async function startStaticServer(options: StaticServerOptions): Promise<S
         return;
       }
 
-      // SPA-style fallback for internal links that were not crawled: serve root index if present.
+      // Dynamic / un-crawled route fallback for navigations: nearest section page, then SPA shell.
       const accept = String(req.headers.accept || "");
-      const rootRoute = routes["/"]?.file;
-      if (accept.includes("text/html") && rootRoute) {
-        const fallback = safeJoin(rootDir, rootRoute);
-        if (fallback && fsSync.existsSync(fallback)) {
-          await sendFile(res, fallback, method);
-          return;
+      if (accept.includes("text/html")) {
+        const fallbackRoute = resolveCatchAll(pathname);
+        if (fallbackRoute) {
+          const fallback = safeJoin(rootDir, fallbackRoute.file);
+          if (fallback && fsSync.existsSync(fallback)) {
+            await sendFile(res, fallback, method, { "x-mirror-fallback": fallbackRoute.kind });
+            return;
+          }
         }
       }
       res.writeHead(404, { "content-type": "text/plain" });

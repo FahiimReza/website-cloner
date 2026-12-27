@@ -483,8 +483,23 @@ export class MirrorBuilder {
 
     await store.rewriteCssUrls();
 
-    const routesByPath: Record<string, MirrorRoute> = {};
+    const routesByPath: Record<string, MirrorRoute & { kind?: string }> = {};
     for (const r of routes) routesByPath[r.path] = r;
+
+    // Detect client-rendered shells (Next/Vite/CRA/Nuxt/SvelteKit) so the server can
+    // serve the shell for dynamic routes that were never crawled.
+    const rootRoute = routes.find((r) => r.path === "/") ?? routes[0];
+    if (rootRoute) {
+      const rootHtml = await fs.readFile(path.join(snapshotDir, rootRoute.file), "utf-8").catch(() => "");
+      const hasShellRoot = /id=["'](__next|root|app|__nuxt|svelte|___gatsby)["']|data-reactroot|ng-version=/i.test(rootHtml);
+      const hasScript = /<script\b/i.test(rootHtml);
+      const anchorCount = (rootHtml.match(/<a\b/gi) || []).length;
+      if (hasShellRoot && hasScript && anchorCount <= 8) {
+        routesByPath["*"] = { ...rootRoute, path: "*", kind: "spa-shell" };
+        logger.info({ route: rootRoute.path }, "SPA shell detected, catch-all registered");
+      }
+    }
+
     await fs.writeFile(path.join(snapshotDir, "routes.json"), JSON.stringify(routesByPath, null, 2), "utf-8");
     await fs.writeFile(path.join(snapshotDir, "assets.json"), JSON.stringify(store.getMapping(), null, 2), "utf-8");
     await fs.writeFile(path.join(snapshotDir, "assets-failed.json"), JSON.stringify(store.getFailures(), null, 2), "utf-8");
