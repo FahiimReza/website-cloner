@@ -1,0 +1,183 @@
+import * as http from "http";
+import * as fs from "fs/promises";
+import * as fsSync from "fs";
+import * as path from "path";
+import * as net from "net";
+
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".xml": "application/xml",
+  ".txt": "text/plain; charset=utf-8",
+  ".map": "application/json",
+  ".bin": "application/octet-stream",
+};
+
+export interface StaticServerOptions {
+  rootDir: string;
+  port?: number;
+  host?: string;
+}
+
+export interface StaticServerHandle {
+  port: number;
+  url: string;
+  close: () => Promise<void>;
+}
+
+export function findFreePort(startPort = 3000, maxPort = 9999): Promise<number> {
+  return new Promise((resolve, reject) => {
+    let port = startPort;
+    const tryPort = () => {
+      if (port > maxPort) {
+        reject(new Error(`No free port in ${startPort}-${maxPort}`));
+        return;
+      }
+      const srv = net.createServer();
+      srv.once("error", () => {
+        port++;
+        tryPort();
+      });
+      srv.once("listening", () => {
+        srv.close(() => resolve(port));
+      });
+      srv.listen(port, "127.0.0.1");
+    };
+    tryPort();
+  });
+}
+
+function safeJoin(root: string, relative: string): string | null {
+  const normalized = path.posix.normalize("/" + relative.replace(/\\/g, "/")).slice(1);
+  const full = path.resolve(root, normalized);
+  const rootResolved = path.resolve(root);
+  if (full !== rootResolved && !full.startsWith(rootResolved + path.sep)) return null;
+  return full;
+}
+
+export async function startStaticServer(options: StaticServerOptions): Promise<StaticServerHandle> {
+  const rootDir = path.resolve(options.rootDir);
+  const host = options.host || "127.0.0.1";
+  const port = options.port ?? (await findFreePort());
+
+  let routes: Record<string, { file: string }> = {};
+  try {
+    routes = JSON.parse(await fs.readFile(path.join(rootDir, "routes.json"), "utf-8"));
+  } catch {
+    routes = {};
+  }
+
+  const sendFile = async (res: http.ServerResponse, filePath: string, method: string) => {
+    const stat = await fs.stat(filePath);
+    const ext = path.extname(filePath).toLowerCase();
+    res.writeHead(200, {
+      "content-type": MIME[ext] || "application/octet-stream",
+      "content-length": stat.size,
+      "cache-control": "no-cache",
+    });
+    if (method === "HEAD") {
+      res.end();
+      return;
+    }
+    fsSync.createReadStream(filePath).pipe(res);
+  };
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const method = req.method || "GET";
+      if (method !== "GET" && method !== "HEAD") {
+        res.writeHead(405, { "content-type": "text/plain" });
+        res.end("method not allowed");
+        return;
+      }
+      const urlObj = new URL(req.url || "/", `http://${host}:${port}`);
+      let pathname = decodeURIComponent(urlObj.pathname);
+
+      // Route table from the snapshot (handles /about.html, /about, /).
+      const routeVariants = [pathname, pathname.replace(/\/+$/, "") || "/", pathname.endsWith("/") ? pathname + "index.html" : pathname + "/"];
+      for (const v of routeVariants) {
+        if (routes[v]?.file) {
+          const target = safeJoin(rootDir, routes[v].file);
+          if (target && fsSync.existsSync(target)) {
+            await sendFile(res, target, method);
+            return;
+          }
+        }
+      }
+
+      const candidate = safeJoin(rootDir, pathname);
+      if (!candidate) {
+        res.writeHead(403, { "content-type": "text/plain" });
+        res.end("forbidden");
+        return;
+      }
+      if (fsSync.existsSync(candidate)) {
+        const st = await fs.stat(candidate);
+        if (st.isDirectory()) {
+          const idx = path.join(candidate, "index.html");
+          if (fsSync.existsSync(idx)) {
+            await sendFile(res, idx, method);
+            return;
+          }
+        } else {
+          await sendFile(res, candidate, method);
+          return;
+        }
+      }
+      if (fsSync.existsSync(candidate + ".html")) {
+        await sendFile(res, candidate + ".html", method);
+        return;
+      }
+
+      // SPA-style fallback for internal links that were not crawled: serve root index if present.
+      const accept = String(req.headers.accept || "");
+      const rootRoute = routes["/"]?.file;
+      if (accept.includes("text/html") && rootRoute) {
+        const fallback = safeJoin(rootDir, rootRoute);
+        if (fallback && fsSync.existsSync(fallback)) {
+          await sendFile(res, fallback, method);
+          return;
+        }
+      }
+      res.writeHead(404, { "content-type": "text/plain" });
+      res.end("not found");
+    } catch (error) {
+      res.writeHead(500, { "content-type": "text/plain" });
+      res.end(String(error));
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => resolve());
+  });
+
+  return {
+    port,
+    url: `http://${host}:${port}`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  };
+}

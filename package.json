@@ -1,0 +1,83 @@
+{
+  "name": "site-cloner",
+  "version": "1.0.0",
+  "description": "Autonomous Website & Architecture Cloner - Crawl, extract, and synthesize production-grade Next.js clones",
+  "type": "module",
+  "main": "dist/cli.js",
+  "bin": {
+    "cloner": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx watch src/cli.ts",
+    "start": "node dist/cli.js",
+    "lint": "eslint src --ext .ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "cloner": "tsx src/cli.ts"
+  },
+  "keywords": [
+    "website-cloner",
+    "web-scraper",
+    "playwright",
+    "nextjs",
+    "tailwind",
+    "design-system-extraction",
+    "autonomous-agent"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "commander": "^12.1.0",
+    "zod": "^3.23.8",
+    "pino": "^9.3.2",
+    "pino-pretty": "^11.2.2",
+    "playwright": "^1.46.1",
+    "p-queue": "^8.0.1",
+    "cheerio": "^1.0.0",
+    "pixelmatch": "^5.3.0",
+    "pngjs": "^7.0.0",
+    "sharp": "^0.33.5",
+    "openai": "^4.56.0",
+    "@anthropic-ai/sdk": "^0.27.3",
+    "js-yaml": "^4.1.0",
+    "glob": "^11.0.0",
+    "fast-glob": "^3.3.2",
+    "fs-extra": "^11.2.0",
+    "chalk": "^5.3.0",
+    "ora": "^8.1.0",
+    "diff": "^5.2.0",
+    "postcss": "^8.4.41",
+    "postcss-value-parser": "^4.2.0",
+    "css-tree": "^2.3.1",
+    "uuid": "^10.0.0",
+    "dotenv": "^16.4.5",
+    "execa": "^9.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.5.0",
+    "@types/pixelmatch": "^5.2.6",
+    "@types/pngjs": "^6.0.4",
+    "@types/js-yaml": "^4.0.9",
+    "@types/fs-extra": "^11.0.4",
+    "@types/diff": "^5.2.1",
+    "@types/uuid": "^10.0.0",
+    "typescript": "^5.5.4",
+    "tsx": "^4.17.0",
+    "vitest": "^2.0.5",
+    "eslint": "^9.9.1",
+    "@typescript-eslint/eslint-plugin": "^8.2.0",
+    "@typescript-eslint/parser": "^8.2.0",
+    "prettier": "^3.3.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "packageManager": "npm@10.8.2",
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "esbuild@0.21.5": true,
+    "sharp@0.33.5": true
+  }
+}
